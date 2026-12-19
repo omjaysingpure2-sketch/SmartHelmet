@@ -180,9 +180,74 @@ function validateMime(mime: string): boolean {
   return ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime.toLowerCase());
 }
 
+function isValidImageBase64(imageBase64: string): boolean {
+  const clean = imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+  if (clean.length < 160) return false;
+  const buf = Buffer.from(clean, 'base64');
+  return buf.length >= 120;
+}
+
+function resolveAiErrorResponse(err: unknown, fallback: string): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : fallback;
+  if (!isModelConfigured()) {
+    return {
+      status: 503,
+      message: 'AI detection model is not loaded: GEMINI_API_KEY is missing in server environment secrets.',
+    };
+  }
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota') ||
+    lower.includes('resource_exhausted')
+  ) {
+    return { status: 429, message: raw };
+  }
+  if (lower.includes('401') || lower.includes('403') || lower.includes('api key not valid')) {
+    return { status: 503, message: 'AI model authentication failed. Check GEMINI_API_KEY configuration on the server.' };
+  }
+  return { status: 500, message: raw };
+}
+
 async function startServer() {
   const app = express();
+
+  // CORS configuration (supports same-origin full-stack hosting AND separate frontend origin via ALLOWED_ORIGINS)
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && (allowedOrigins.length === 0 || allowedOrigins.includes(origin))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '25mb' }));
+
+  // 0. Health Check Endpoint
+  app.get('/api/health', (_req, res) => {
+    const modelConfigured = isModelConfigured();
+    res.status(200).json({
+      ok: true,
+      status: 'healthy',
+      service: 'HelmGuard AI Express Backend',
+      modelConfigured,
+      model: DETECTION_MODEL,
+      uptimeSec: Math.round(process.uptime()),
+      timestampIso: new Date().toISOString(),
+    });
+  });
 
   // 1. Model Status & Capability Validation
   app.get('/api/model/status', (_req, res) => {
@@ -219,6 +284,9 @@ async function startServer() {
       if (!validateMime(mimeType)) {
         return res.status(400).json({ error: 'Unsupported frame image format. Use JPG, PNG, or WEBP.' });
       }
+      if (!isValidImageBase64(imageBase64)) {
+        return res.status(400).json({ error: 'Captured frame is empty or corrupted. Please capture another photo.' });
+      }
 
       const result = await analyzeImageWithAI({
         imageBase64,
@@ -237,9 +305,9 @@ async function startServer() {
 
       res.json(result);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Live frame AI detection failed.';
+      const { status, message } = resolveAiErrorResponse(err, 'Live frame AI detection failed.');
       pushServerNotification('ai_error', 'AI Detection Error', message, 'warning');
-      res.status(isModelConfigured() ? 500 : 503).json({ error: message });
+      res.status(status).json({ error: message });
     }
   });
 
@@ -283,6 +351,10 @@ async function startServer() {
         captureEvidence = body.captureEvidence !== false;
       }
 
+      if (!isValidImageBase64(imageBase64)) {
+        return res.status(400).json({ error: 'Uploaded image is empty or corrupted. Please choose a valid JPG, PNG, or WEBP image.' });
+      }
+
       const result = await analyzeImageWithAI({
         imageBase64,
         mimeType,
@@ -299,9 +371,9 @@ async function startServer() {
 
       res.json(result);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Image AI detection failed.';
+      const { status, message } = resolveAiErrorResponse(err, 'Image AI detection failed.');
       pushServerNotification('ai_error', 'Image Detection Failed', message, 'warning');
-      res.status(isModelConfigured() ? 500 : 503).json({ error: message });
+      res.status(status).json({ error: message });
     }
   });
 
@@ -412,9 +484,9 @@ async function startServer() {
 
       res.json(summary);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Video frame analysis failed.';
+      const { status, message } = resolveAiErrorResponse(err, 'Video frame analysis failed.');
       pushServerNotification('ai_error', 'Video Detection Failed', message, 'warning');
-      res.status(isModelConfigured() ? 500 : 503).json({ error: message });
+      res.status(status).json({ error: message });
     }
   });
 
@@ -448,7 +520,7 @@ async function startServer() {
     res.json({ count: recentDetections.length, items: recentDetections });
   });
 
-  app.get('/api/dashboard/statistics', (_req, res) => {
+  const buildStatisticsPayload = () => {
     const totalRiders = recentDetections.reduce((s, d) => s + d.riderCount, 0);
     const helmetDetected = recentDetections.reduce((s, d) => s + d.helmetCount, 0);
     const noHelmetDetected = recentDetections.reduce((s, d) => s + d.noHelmetCount, 0);
@@ -456,7 +528,7 @@ async function startServer() {
     const tripleRiding = recentDetections.filter((d) => d.tripleRiding).length;
     const compliancePercentage = totalRiders > 0 ? Math.round((helmetDetected / totalRiders) * 1000) / 10 : 0;
 
-    res.json({
+    return {
       totalDetections: recentDetections.length,
       totalRiders,
       helmetDetected,
@@ -465,7 +537,15 @@ async function startServer() {
       tripleRiding,
       compliancePercentage,
       hardware: refreshHardwareOnlineFlag(),
-    });
+    };
+  };
+
+  app.get('/api/dashboard/statistics', (_req, res) => {
+    res.json(buildStatisticsPayload());
+  });
+
+  app.get('/api/detect/statistics', (_req, res) => {
+    res.json(buildStatisticsPayload());
   });
 
   app.get('/api/notifications', (_req, res) => {
@@ -492,9 +572,8 @@ async function startServer() {
 
       res.json(result);
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to reach AI Road Safety Assistant.';
-      res.status(isModelConfigured() ? 500 : 503).json({ error: message });
+      const { status, message } = resolveAiErrorResponse(err, 'Unable to reach AI Road Safety Assistant.');
+      res.status(status).json({ error: message });
     }
   });
 
@@ -570,6 +649,38 @@ async function startServer() {
       updatedAt: hardwareState.lastCommandAtIso || nowIso,
     });
   });
+
+  // Explicit JSON 404 handler for unknown /api/* routes (prevents returning HTML SPA fallback!)
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `API route not found: ${req.method} ${req.originalUrl}`,
+    });
+  });
+
+  // Explicit JSON error middleware for malformed JSON bodies, payload limits, and unexpected /api errors
+  app.use(
+    (
+      err: { status?: number; type?: string; message?: string },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (req.originalUrl.startsWith('/api')) {
+        const status =
+          err?.type === 'entity.too.large'
+            ? 413
+            : typeof err?.status === 'number' && err.status >= 400
+              ? err.status
+              : 500;
+        const message =
+          err?.type === 'entity.too.large'
+            ? 'Request payload exceeds the 25 MB server limit.'
+            : err?.message || 'Unexpected backend server error.';
+        return res.status(status).json({ error: message });
+      }
+      next(err);
+    }
+  );
 
   // Mount Vite middleware in development, static dist/ in production
   const isProd = process.env.NODE_ENV === 'production';

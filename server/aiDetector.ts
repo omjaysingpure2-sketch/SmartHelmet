@@ -17,7 +17,18 @@ import type {
   ViolationType,
 } from '../src/types/detection.ts';
 
-export const DETECTION_MODEL = 'gemini-helium';
+export const DETECTION_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_DETECTION_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+
+function isRateLimitError(err: unknown): boolean {
+  const raw = String(err instanceof Error ? err.message : err).toLowerCase();
+  return (
+    raw.includes('429') ||
+    raw.includes('rate limit') ||
+    raw.includes('quota') ||
+    raw.includes('resource_exhausted')
+  );
+}
 
 let cachedClient: GoogleGenAI | null = null;
 
@@ -73,6 +84,7 @@ interface RawModelResponse {
   riders?: Array<{
     id?: string;
     vehicle_id?: string | null;
+    role?: 'rider' | 'passenger';
     activity?: RawActivity;
     riding_pose_verified?: boolean;
     rider_confidence?: number;
@@ -159,15 +171,16 @@ function pedestrianLabel(activity: PedestrianActivity): string {
     case 'standing':
       return 'Standing Person Detected – Safe. No Traffic Violation.';
     case 'walking':
-      return 'Walking Person Detected – No Traffic Violation.';
     case 'running':
-      return 'Running Person Detected – No Traffic Violation.';
+      return 'Person Detected – No Helmet Violation.';
     case 'near_vehicle':
-      return 'Pedestrian Walking Near Vehicle – No Traffic Violation.';
+      return 'Pedestrian Detected – No Traffic Violation.';
     case 'bicycle':
-      return 'Bicycle Rider – No Two-Wheeler Violation.';
+      return 'Pedestrian Detected – No Traffic Violation.';
+    case 'unknown_activity':
+      return 'Unable to Confirm Detection. Please Capture Another Photo.';
     default:
-      return 'Pedestrian Detected – Safe.';
+      return 'Pedestrian Detected – No Traffic Violation.';
   }
 }
 
@@ -241,6 +254,11 @@ const DETECTION_SCHEMA = {
         properties: {
           id: { type: 'string' },
           vehicle_id: { type: 'string', description: 'Exact matching ID from vehicles[] (e.g. V1). NEVER NONE.' },
+          role: {
+            type: 'string',
+            enum: ['rider', 'passenger'],
+            description: 'rider = driver controlling handlebars; passenger = pillion seated behind the driver on the same vehicle.',
+          },
           activity: {
             type: 'string',
             enum: ['riding_motorcycle', 'riding_scooter', 'unknown_activity'],
@@ -262,6 +280,7 @@ const DETECTION_SCHEMA = {
         required: [
           'id',
           'vehicle_id',
+          'role',
           'activity',
           'riding_pose_verified',
           'rider_confidence',
@@ -283,10 +302,11 @@ const SYSTEM_INSTRUCTION = `You are a strict Human Activity Recognition, Rider V
 STAGE 1 — FIRST IDENTIFY EVERY PERSON'S REAL ACTIVITY (pose & environment):
 - Sitting on a chair, sofa, desk, bench, indoors, or in front of a laptop/webcam -> pedestrians[] with activity: "sitting"
 - Standing still anywhere -> pedestrians[] with activity: "standing"
-- Walking on a road, footpath, room, or beside a parked vehicle -> pedestrians[] with activity: "walking" (or "near_vehicle" if next to a parked motorcycle/scooter)
-- Running/jogging -> pedestrians[] with activity: "running"
+- Standing/walking beside a parked motorcycle/scooter without sitting on it -> pedestrians[] with activity: "near_vehicle"
+- Walking on a road, footpath, or room (ONLY when stride/posture clearly shows walking) -> pedestrians[] with activity: "walking"
+- Running/jogging (ONLY when dynamic running posture/motion clearly shows running) -> pedestrians[] with activity: "running"
 - Riding a bicycle -> pedestrians[] with activity: "bicycle"
-- Unclear activity -> pedestrians[] with activity: "unknown_activity"
+- Single still photo where posture is ambiguous, blurry, cropped, or movement cannot be proven -> pedestrians[] with activity: "unknown_activity" (DO NOT guess walking or running!)
 
 STAGE 2 — STRICT RIDER VERIFICATION (NO FALSE VIOLATIONS!):
 - NEVER classify a person sitting in front of a laptop, indoors, on a chair, standing, walking, or running as a vehicle rider!
@@ -295,12 +315,15 @@ STAGE 2 — STRICT RIDER VERIFICATION (NO FALSE VIOLATIONS!):
   1. A motorcycle or scooter is clearly detected in vehicles[].
   2. The person's body is physically positioned ON that vehicle's seat/saddle (not merely standing/sitting next to or in front of a parked bike in the background).
   3. Their pose is clearly consistent with riding_motorcycle or riding_scooter.
+- Label the operator controlling the handlebars as role: "rider" and any pillion seated behind them as role: "passenger".
 - If no motorcycle or scooter exists in the frame, riders[] MUST be an empty array [].
 
 STAGE 3 — HELMET, TRIPLE-RIDING & ANPR (ONLY FOR VERIFIED VEHICLES & RIDERS):
-- Helmet status for verified riders ONLY: "helmet" (protective motorcycle crash helmet), "no_helmet" (bare head/hair/cap/beanie), or "uncertain" (blurry/dark/occluded).
-- Triple-riding: count ONLY verified riders seated on the same motorcycle/scooter. Never count pedestrians as passengers.
+- Helmet status for verified riders/passengers ONLY: "helmet" (protective motorcycle crash helmet), "no_helmet" (bare head/hair/cap/beanie), or "uncertain" (blurry/dark/occluded).
+- Triple-riding: count ONLY verified riders/passengers seated on the same motorcycle/scooter. Never count pedestrians as passengers.
 - ANPR: extract exact characters on visible license plates (Indian formats such as MH12DE1433, DL3CAF5031, KA01AB1234, etc., or standard plates). If blurry, distant, angled, or absent, set plate_recognized: false and plate_number: "". NEVER invent or guess plate numbers.
+- If the image is empty (no person and no vehicle), return pedestrians: [], vehicles: [], riders: [] and scene_quality: "no_rider".
+- If the image is too blurry, dark, or occluded to confirm detection, set scene_quality: "low_light" or "occluded".
 
 Return all bounding boxes strictly as [ymin, xmin, ymax, xmax] integers normalized 0 to 1000. Never identify people by name or face.`;
 
@@ -318,28 +341,47 @@ export async function analyzeImageWithAI(params: {
   const cleanBase64 = params.imageBase64.replace(/^data:[^;]+;base64,/, '');
 
   const promptText =
-    'Step 1: Identify every person\'s actual human activity (sitting, standing, walking, running, near_vehicle, bicycle, riding_motorcycle, riding_scooter, or unknown_activity). ' +
-    'Step 2: Detect actual motorcycles/scooters and ONLY list a person in riders[] if they are physically seated ON that detected vehicle with a riding pose. If this is an indoor/laptop webcam scene with a person sitting or standing and NO motorcycle/scooter, put them in pedestrians[] and return riders: []. ' +
-    'Step 3: For verified riders only, classify helmet status; for verified motorcycles/scooters, perform ANPR on sharply readable plates only without guessing.';
+    'Step 1: Identify every person\'s actual human activity (sitting, standing, walking, running, near_vehicle, bicycle, riding_motorcycle, riding_scooter, or unknown_activity). On a single still photo, do NOT invent walking/running if movement is not clearly visible—use standing or unknown_activity instead. ' +
+    'Step 2: Detect actual motorcycles/scooters and ONLY list a person in riders[] (role: "rider" or "passenger") if they are physically seated ON that detected vehicle with a riding pose. If this is an indoor/laptop webcam scene with a person sitting or standing and NO motorcycle/scooter, put them in pedestrians[] and return riders: []. ' +
+    'Step 3: For verified riders/passengers only, classify helmet status; for verified motorcycles/scooters, perform ANPR on sharply readable plates only without guessing.';
 
-  const interaction = await ai.interactions.create({
-    model: DETECTION_MODEL,
-    system_instruction: SYSTEM_INSTRUCTION,
-    input: [
-      { type: 'image', mime_type: cleanMime, data: cleanBase64 },
-      { type: 'text', text: promptText },
-    ],
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: DETECTION_SCHEMA as unknown as Record<string, unknown>,
-    },
-    store: false,
-  });
+  let rawText = '';
+  let usedModel: string = DETECTION_MODEL;
+  let lastError: unknown = null;
 
-  const rawText = interaction.output_text?.trim();
+  for (const candidateModel of FALLBACK_DETECTION_MODELS) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: candidateModel,
+        system_instruction: SYSTEM_INSTRUCTION,
+        input: [
+          { type: 'image', mime_type: cleanMime, data: cleanBase64 },
+          { type: 'text', text: promptText },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: DETECTION_SCHEMA as unknown as Record<string, unknown>,
+        },
+        store: false,
+      });
+
+      rawText = interaction.output_text?.trim() || '';
+      usedModel = candidateModel;
+      if (rawText) break;
+      lastError = new Error(`AI detection model (${candidateModel}) returned an empty response.`);
+    } catch (err) {
+      lastError = err;
+      if (!isRateLimitError(err)) {
+        throw err;
+      }
+    }
+  }
+
   if (!rawText) {
-    throw new Error('AI detection model returned an empty response.');
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('AI detection model returned an empty response.');
   }
 
   let parsed: RawModelResponse;
@@ -354,6 +396,7 @@ export async function analyzeImageWithAI(params: {
     source: params.source,
     threshold,
     evidenceUrl: params.evidenceUrl,
+    modelUsed: usedModel,
   });
 }
 
@@ -362,8 +405,9 @@ function buildDeterministicResult(args: {
   source: DetectionSource;
   threshold: number;
   evidenceUrl?: string;
+  modelUsed?: string;
 }): DetectionAnalysisResult {
-  const { parsed, source, threshold, evidenceUrl } = args;
+  const { parsed, source, threshold, evidenceUrl, modelUsed } = args;
   const detectionId = `DET-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
   const timestampIso = new Date().toISOString();
 
@@ -380,23 +424,25 @@ function buildDeterministicResult(args: {
   });
 
   const pedestrians: DetectedPedestrian[] = rawPedestrians.map((p, idx) => {
-    const mapped: PedestrianActivity =
+    const pedConf = clampConfidence(p.confidence);
+    const rawAct: PedestrianActivity =
       p.activity === 'running' ||
       p.activity === 'sitting' ||
       p.activity === 'standing' ||
+      p.activity === 'walking' ||
       p.activity === 'near_vehicle' ||
-      p.activity === 'bicycle'
+      p.activity === 'bicycle' ||
+      p.activity === 'unknown_activity'
         ? p.activity
-        : 'walking';
+        : 'unknown_activity';
+    // Never invent an activity label when confidence is below threshold
+    const mapped: PedestrianActivity = pedConf < threshold ? 'unknown_activity' : rawAct;
     return {
       id: (p.id && /^[a-zA-Z0-9_-]+$/.test(p.id) ? p.id : `P${idx + 1}`).slice(0, 16),
       activity: mapped,
       bbox: clampBBox(p.bbox),
-      confidence: clampConfidence(p.confidence),
-      label:
-        p.activity === 'unknown_activity'
-          ? 'Unknown Activity – No Traffic Violation.'
-          : pedestrianLabel(mapped),
+      confidence: pedConf,
+      label: pedestrianLabel(mapped),
     };
   });
 
@@ -421,16 +467,16 @@ function buildDeterministicResult(args: {
     const riderConf = clampConfidence(r.rider_confidence ?? r.confidence);
 
     if (!matchedVeh || !isMotorized) {
-      // No motorcycle/scooter detected -> strictly downgrade to pedestrian (NO violation!)
+      // No motorcycle/scooter detected -> strictly downgrade to non-rider (NO violation!)
       pedestrians.push({
         id: `P${pedestrians.length + 1}`,
-        activity: matchedVeh?.type === 'bicycle' ? 'bicycle' : 'sitting',
+        activity: matchedVeh?.type === 'bicycle' ? 'bicycle' : 'unknown_activity',
         bbox: candidateBox,
         confidence: clampConfidence(r.confidence),
         label:
           matchedVeh?.type === 'bicycle'
             ? pedestrianLabel('bicycle')
-            : 'Sitting Person Detected – Safe. No Traffic Violation.',
+            : 'Unable to Confirm Detection. Please Capture Another Photo.',
       });
       return;
     }
@@ -461,16 +507,28 @@ function buildDeterministicResult(args: {
     const helmetCandidate = r.helmet_bbox ? clampBBox(r.helmet_bbox) : null;
     const helmetBbox = helmetCandidate && hasValidBox(helmetCandidate) ? helmetCandidate : null;
 
+    const existingOnSameVeh = verifiedRiders.filter((vr) => vr.vehicleId === matchedVeh.id).length;
+    const role: 'rider' | 'passenger' =
+      r.role === 'passenger' ? 'passenger' : r.role === 'rider' && existingOnSameVeh === 0 ? 'rider' : existingOnSameVeh > 0 ? 'passenger' : 'rider';
+    const act: 'riding_motorcycle' | 'riding_scooter' | 'unknown_activity' =
+      r.activity === 'riding_motorcycle' || r.activity === 'riding_scooter'
+        ? r.activity
+        : matchedVeh.type === 'scooter'
+          ? 'riding_scooter'
+          : 'riding_motorcycle';
+
     let warning: string | null = null;
     if (helmetStatus === 'no_helmet') {
-      warning = `No Helmet Detected – Traffic Violation (${id}).`;
+      warning = `No Helmet Detected – Traffic Safety Violation (${id}).`;
     } else if (helmetStatus === 'uncertain') {
-      warning = `Helmet Status Uncertain – Please Check Again (${id}, ${helmetConf.toFixed(0)}%).`;
+      warning = `Unable to Confirm Detection. Please Capture Another Photo (${id}, ${helmetConf.toFixed(0)}%).`;
     }
 
     verifiedRiders.push({
       id,
       vehicleId: matchedVeh.id,
+      role,
+      activity: act,
       helmetStatus,
       rawHelmetStatus,
       confidence: helmetConf,
@@ -566,6 +624,8 @@ function buildDeterministicResult(args: {
   const motorcycleCount = vehicles.filter((v) => v.type === 'motorcycle').length;
   const scooterCount = vehicles.filter((v) => v.type === 'scooter').length;
   const riderCount = verifiedRiders.length;
+  const passengerCount = verifiedRiders.filter((r) => r.role === 'passenger').length;
+  const personCount = riderCount + pedestrians.length;
   const helmetCount = verifiedRiders.filter((r) => r.helmetStatus === 'helmet').length;
   const noHelmetCount = verifiedRiders.filter((r) => r.helmetStatus === 'no_helmet').length;
   const uncertainCount = verifiedRiders.filter((r) => r.helmetStatus === 'uncertain').length;
@@ -574,60 +634,151 @@ function buildDeterministicResult(args: {
   if (vehicles.length === 1) vehicleType = vehicles[0].type;
   else if (vehicles.length > 1) vehicleType = 'multiple';
 
+  const rawSceneQuality: SceneQuality =
+    parsed.scene_quality === 'low_light' || parsed.scene_quality === 'occluded' || parsed.scene_quality === 'clear'
+      ? parsed.scene_quality
+      : 'no_rider';
+
+  const sceneQuality: SceneQuality =
+    riderCount === 0 && vehicles.length === 0 && pedestrians.length === 0
+      ? rawSceneQuality === 'low_light' || rawSceneQuality === 'occluded'
+        ? rawSceneQuality
+        : 'no_rider'
+      : rawSceneQuality === 'no_rider'
+        ? 'clear'
+        : rawSceneQuality;
+
+  // Prefer the highest-confidence non-rider pedestrian when classifying pedestrian_only scenes
+  const primaryPed =
+    pedestrians.length > 0
+      ? [...pedestrians].sort((a, b) => b.confidence - a.confidence)[0]
+      : null;
+
   let overallStatus: OverallStatus = 'no_rider';
   let violationType: ViolationType = 'none';
   let ledCommand: LedCommand = 'UNCERTAIN';
-  let message = 'No Vehicle Rider Detected.';
+  let message = 'No Person Detected. Please Capture Another Photo.';
+  let detectionCategory = 'No Person Detected';
+  let helmetStatusSummary = 'Not Applicable';
+  let riderStatusSummary = 'No Person Detected';
 
   if (riderCount === 0 && unconfirmedRiderAssociation) {
     overallStatus = 'uncertain';
     violationType = 'uncertain';
     ledCommand = 'UNCERTAIN';
-    message = 'Unable to Confirm Rider – No Violation Generated.';
-  } else if (riderCount === 0 && pedestrians.length > 0) {
-    overallStatus = 'pedestrian_only';
-    violationType = 'none';
+    message = 'Unable to Confirm Detection. Please Capture Another Photo.';
+    detectionCategory = 'Uncertain';
+    helmetStatusSummary = 'Uncertain';
+    riderStatusSummary = 'Unconfirmed Rider Association';
+  } else if (riderCount === 0 && primaryPed) {
+    if (primaryPed.activity === 'unknown_activity') {
+      overallStatus = 'uncertain';
+      violationType = 'uncertain';
+      ledCommand = 'UNCERTAIN';
+      message = 'Unable to Confirm Detection. Please Capture Another Photo.';
+      detectionCategory = 'Uncertain';
+      helmetStatusSummary = 'Uncertain';
+      riderStatusSummary = 'Activity Unclear';
+    } else {
+      overallStatus = 'pedestrian_only';
+      violationType = 'none';
+      ledCommand = 'UNCERTAIN';
+      message = primaryPed.label;
+      if (primaryPed.activity === 'sitting') {
+        detectionCategory = 'Sitting Person (No Violation)';
+        riderStatusSummary = 'Not a Rider (Sitting Person)';
+      } else if (primaryPed.activity === 'standing') {
+        detectionCategory = 'Standing Person (No Violation)';
+        riderStatusSummary = 'Not a Rider (Standing Person)';
+      } else if (primaryPed.activity === 'walking') {
+        detectionCategory = 'Walking Person (No Violation)';
+        riderStatusSummary = 'Not a Rider (Walking Person)';
+      } else if (primaryPed.activity === 'running') {
+        detectionCategory = 'Running Person (No Violation)';
+        riderStatusSummary = 'Not a Rider (Running Person)';
+      } else if (primaryPed.activity === 'near_vehicle') {
+        detectionCategory = 'Pedestrian Near Vehicle';
+        riderStatusSummary = 'Pedestrian Near Vehicle (Not Riding)';
+      } else {
+        detectionCategory = 'Non-Motorized / Pedestrian';
+        riderStatusSummary = 'Not a Motorized Two-Wheeler Rider';
+      }
+      helmetStatusSummary = 'Not Applicable (No Rider)';
+    }
+  } else if (riderCount === 0 && (sceneQuality === 'low_light' || sceneQuality === 'occluded')) {
+    overallStatus = 'uncertain';
+    violationType = 'uncertain';
     ledCommand = 'UNCERTAIN';
-    message = pedestrians[0].label;
+    message = 'Unable to Confirm Detection. Please Capture Another Photo.';
+    detectionCategory = 'Uncertain (Unclear Image)';
+    helmetStatusSummary = 'Uncertain';
+    riderStatusSummary = 'Unable to Confirm';
   } else if (riderCount === 0) {
     overallStatus = 'no_rider';
     violationType = 'none';
     ledCommand = 'UNCERTAIN';
-    message = 'No Vehicle Rider Detected.';
+    message = 'No Person Detected. Please Capture Another Photo.';
+    detectionCategory = 'No Person Detected';
+    helmetStatusSummary = 'Not Applicable';
+    riderStatusSummary = vehicles.length > 0 ? 'Unattended Vehicle (No Rider)' : 'No Person Detected';
   } else if (anyTripleRiding && noHelmetCount > 0) {
     overallStatus = 'warning';
     violationType = 'multiple';
     ledCommand = 'WARNING';
     message = 'Multiple Violations – No Helmet and Triple Riding.';
+    detectionCategory = 'Traffic Safety Violation';
+    helmetStatusSummary = 'No Helmet Detected';
+    riderStatusSummary = 'Verified Rider · Triple Riding';
   } else if (anyTripleRiding) {
     overallStatus = 'warning';
     violationType = 'triple_riding';
     ledCommand = 'WARNING';
     message = 'Triple Riding Violation.';
+    detectionCategory = 'Traffic Safety Violation';
+    helmetStatusSummary = uncertainCount > 0 ? 'Uncertain' : 'Helmet Detected';
+    riderStatusSummary = 'Verified Rider · Triple Riding';
   } else if (noHelmetCount > 0) {
     overallStatus = 'warning';
     violationType = 'no_helmet';
     ledCommand = 'WARNING';
-    message = 'No Helmet Detected – Traffic Violation.';
+    message = 'No Helmet Detected – Traffic Safety Violation.';
+    detectionCategory = 'Traffic Safety Violation';
+    helmetStatusSummary = helmetCount > 0 ? 'Mixed (No Helmet Detected)' : 'No Helmet Detected';
+    riderStatusSummary =
+      verifiedRiders[0]?.activity === 'riding_scooter'
+        ? 'Verified Scooter Rider'
+        : 'Verified Motorcycle Rider';
   } else if (uncertainCount > 0 || anyUncertainRiderCount) {
     overallStatus = 'uncertain';
     violationType = 'uncertain';
     ledCommand = 'UNCERTAIN';
-    message = 'Helmet Status Uncertain – Please Check Again.';
+    message = 'Unable to Confirm Detection. Please Capture Another Photo.';
+    detectionCategory = 'Uncertain';
+    helmetStatusSummary = 'Uncertain';
+    riderStatusSummary =
+      verifiedRiders[0]?.activity === 'riding_scooter'
+        ? 'Verified Scooter Rider'
+        : 'Verified Motorcycle Rider';
   } else {
     overallStatus = 'safe';
     violationType = 'none';
     ledCommand = 'SAFE';
-    if (doubleRidingCount > 0 || riderCount === 2) {
-      message = 'Safe – Double Riding.';
-    } else {
-      message = 'Helmet Detected – Safe.';
-    }
+    message = 'Helmet Detected – Safe Riding.';
+    detectionCategory = 'Safe Riding';
+    helmetStatusSummary = 'Helmet Detected';
+    riderStatusSummary =
+      verifiedRiders[0]?.activity === 'riding_scooter'
+        ? passengerCount > 0
+          ? 'Verified Scooter Rider + Passenger'
+          : 'Verified Scooter Rider'
+        : passengerCount > 0
+          ? 'Verified Motorcycle Rider + Passenger'
+          : 'Verified Motorcycle Rider';
   }
 
   let ridingSummary =
-    pedestrians.length > 0
-      ? `${pedestrians[0].label}`
+    primaryPed
+      ? `${primaryPed.label}`
       : 'No motorcycle or scooter rider verified in frame.';
   if (vehicles.length > 0) {
     const active = vehicles
@@ -638,7 +789,7 @@ function buildDeterministicResult(args: {
         ? active.join(' | ')
         : `${vehicles.length} parked/unattended vehicle(s) detected — no verified rider.`;
     if (pedestrians.length > 0) {
-      ridingSummary += ` · ${pedestrians.length} ordinary person(s) excluded from violations.`;
+      ridingSummary += ` · ${pedestrians.length} non-rider person(s) excluded from violations.`;
     }
   }
 
@@ -651,18 +802,11 @@ function buildDeterministicResult(args: {
           ? Math.round((vehicles.reduce((acc, v) => acc + v.confidence, 0) / vehicles.length) * 10) / 10
           : 0;
 
-  const sceneQuality: SceneQuality =
-    riderCount === 0 && vehicles.length === 0 && pedestrians.length === 0
-      ? 'no_rider'
-      : parsed.scene_quality === 'low_light' || parsed.scene_quality === 'occluded' || parsed.scene_quality === 'clear'
-        ? parsed.scene_quality
-        : 'clear';
-
   return {
     detectionId,
     timestampIso,
     source,
-    model: DETECTION_MODEL,
+    model: modelUsed || DETECTION_MODEL,
     confidenceThreshold: threshold,
     vehicles,
     riders: verifiedRiders,
@@ -674,13 +818,18 @@ function buildDeterministicResult(args: {
     doubleRidingCount,
     tripleRidingCount,
     vehicleType,
+    personCount,
     riderCount,
+    passengerCount,
     helmetCount,
     noHelmetCount,
     uncertainCount,
     tripleRiding: anyTripleRiding,
     overallStatus,
     violationType,
+    detectionCategory,
+    helmetStatusSummary,
+    riderStatusSummary,
     confidence: averageConfidence,
     sceneQuality,
     ledCommand,

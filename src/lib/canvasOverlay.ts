@@ -123,9 +123,10 @@ export function drawDetectionsOnCanvas(
       ctx.strokeRect(riderRect.x, riderRect.y, riderRect.w, riderRect.h);
 
       const vehTag = r.vehicleId ? ` · ${r.vehicleId}` : '';
+      const roleTag = r.role === 'passenger' ? 'Passenger' : 'Rider';
       drawRoundedLabel(
         ctx,
-        `${r.id}${vehTag} · ${statusText} ${Math.round(r.confidence)}%`,
+        `${r.id} ${roleTag}${vehTag} · ${statusText} ${Math.round(r.confidence)}%`,
         riderRect.x,
         riderRect.y,
         color

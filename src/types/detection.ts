@@ -13,7 +13,8 @@ export type PedestrianActivity =
   | 'sitting'
   | 'standing'
   | 'near_vehicle'
-  | 'bicycle';
+  | 'bicycle'
+  | 'unknown_activity';
 
 /** Bounding box normalized to [ymin, xmin, ymax, xmax] in range 0..1000 */
 export type NormalizedBBox = [number, number, number, number];
@@ -43,6 +44,8 @@ export interface DetectedRider {
   id: string;
   vehicleId: string | null;
   trackingId?: string | null;
+  role?: 'rider' | 'passenger';
+  activity?: 'riding_motorcycle' | 'riding_scooter' | 'unknown_activity';
   helmetStatus: HelmetStatus;
   rawHelmetStatus: HelmetStatus;
   confidence: number;
@@ -85,13 +88,18 @@ export interface DetectionAnalysisResult {
   doubleRidingCount: number;
   tripleRidingCount: number;
   vehicleType: VehicleType;
+  personCount?: number;
   riderCount: number;
+  passengerCount?: number;
   helmetCount: number;
   noHelmetCount: number;
   uncertainCount: number;
   tripleRiding: boolean;
   overallStatus: OverallStatus;
   violationType: ViolationType;
+  detectionCategory?: string;
+  helmetStatusSummary?: string;
+  riderStatusSummary?: string;
   confidence: number;
   sceneQuality: SceneQuality;
   ledCommand: LedCommand;

@@ -52,6 +52,7 @@ import { ReportsPage } from './pages/ReportsPage';
 import { SafetyAssistantPage } from './pages/SafetyAssistantPage';
 import { VideoDetectionPage } from './pages/VideoDetectionPage';
 import { getStoredLanguage, I18N, persistLanguage } from './lib/i18n';
+import { safeApiFetch } from './lib/apiClient';
 import { ASSISTANT_RESPONSES, speakAlert } from './lib/voiceAndGps';
 import {
   isSpeechRecognitionSupported,
@@ -138,11 +139,8 @@ export default function App() {
   // Boot check: Firestore connection + AI model status + ESP32-S3 status
   const refreshHardwareStatus = useCallback(async () => {
     try {
-      const resp = await fetch('/api/hardware/status');
-      if (resp.ok) {
-        const data = (await resp.json()) as HardwareState;
-        setHardware(data);
-      }
+      const data = await safeApiFetch<HardwareState>('/api/hardware/status');
+      setHardware(data);
     } catch {
       // Leave current state unchanged on transient network error
     }
@@ -150,17 +148,19 @@ export default function App() {
 
   useEffect(() => {
     testFirestoreConnection();
-    fetch('/api/model/status')
-      .then((r) => r.json())
-      .then((d) => setModelStatus(d as ModelStatusResponse))
-      .catch(() =>
+    safeApiFetch<ModelStatusResponse>('/api/model/status')
+      .then((d) => setModelStatus(d))
+      .catch((err) =>
         setModelStatus({
           available: false,
           engine: 'Express Vision Server',
           model: 'unavailable',
           defaultConfidenceThreshold: 60,
           supportedModes: [],
-          message: 'Unable to reach AI detection backend.',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Unable to reach AI detection backend.',
         })
       );
     refreshHardwareStatus();
@@ -222,7 +222,7 @@ export default function App() {
   const sendHardwareCommand = useCallback(
     async (state: LedCommand, message: string) => {
       try {
-        const resp = await fetch('/api/hardware/alert', {
+        const data = await safeApiFetch<{ state?: HardwareState }>('/api/hardware/alert', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -232,10 +232,7 @@ export default function App() {
             communicationMode: hwConfig.communicationMode,
           }),
         });
-        if (resp.ok) {
-          const data = await resp.json();
-          if (data?.state) setHardware(data.state as HardwareState);
-        }
+        if (data?.state) setHardware(data.state);
       } catch {
         // Handled silently; Hardware page shows offline state
       }
@@ -733,13 +730,16 @@ export default function App() {
               if (fbUser) {
                 await saveHardwareConfig({ ...nextCfg, ownerId: fbUser.uid });
               }
-              await fetch('/api/hardware/status', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(nextCfg),
-              }).then(async (r) => {
-                if (r.ok) setHardware(await r.json());
-              });
+              try {
+                const updated = await safeApiFetch<HardwareState>('/api/hardware/status', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(nextCfg),
+                });
+                setHardware(updated);
+              } catch {
+                // Keep saved Firestore config even if backend is temporarily unreachable
+              }
             }}
             onSendCommand={sendHardwareCommand}
             onRefreshStatus={refreshHardwareStatus}

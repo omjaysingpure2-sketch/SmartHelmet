@@ -14,6 +14,7 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
+import { resolveApiUrl } from './apiClient';
 import { ADMIN_EMAIL, db, handleFirestoreError, OperationType } from './firebase';
 import type {
   DetectionAnalysisResult,
@@ -216,7 +217,7 @@ export async function deleteDetectionRecord(id: string, evidenceUrl?: string): P
   try {
     await deleteDoc(doc(db, 'detections', id));
     if (evidenceUrl && evidenceUrl.startsWith('/api/evidence/')) {
-      await fetch(evidenceUrl, { method: 'DELETE' }).catch(() => undefined);
+      await fetch(resolveApiUrl(evidenceUrl), { method: 'DELETE' }).catch(() => undefined);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `detections/${id}`);

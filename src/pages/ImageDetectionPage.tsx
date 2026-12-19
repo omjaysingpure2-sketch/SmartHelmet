@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, ImageUp, Loader2, ScanEye, Trash2 } from 'lucide-react';
 import { DetectionResultCard } from '../components/DetectionResultCard';
+import { safeApiFetch } from '../lib/apiClient';
 import { drawDetectionsOnCanvas } from '../lib/canvasOverlay';
 import { getVoicePhrase, I18N } from '../lib/i18n';
 import { captureGpsLocationOnce, speakAlert } from '../lib/voiceAndGps';
@@ -74,6 +75,7 @@ export function ImageDetectionPage({ settings, onDetectionComplete, onErrorNotif
   const handleAnalyze = async () => {
     if (!selectedFile) return;
     setAnalyzing(true);
+    setResult(null);
     setError(null);
 
     try {
@@ -82,22 +84,16 @@ export function ImageDetectionPage({ settings, onDetectionComplete, onErrorNotif
       formData.append('confidenceThreshold', String(settings.confidenceThreshold));
       formData.append('captureEvidence', String(settings.captureEvidence));
 
-      const resp = await fetch('/api/detect/image', {
+      let analysis = await safeApiFetch<DetectionAnalysisResult>('/api/detect/image', {
         method: 'POST',
         body: formData,
+        timeoutMs: 45000,
       });
-
-      const payload = await resp.json();
-      if (!resp.ok) {
-        throw new Error(payload?.error || `Detection failed (HTTP ${resp.status}).`);
-      }
-
-      let analysis = payload as DetectionAnalysisResult;
       if (analysis.overallStatus === 'warning' && settings.gpsEnabled) {
         const gps = await captureGpsLocationOnce(true);
         analysis = { ...analysis, gps };
       }
-      if (analysis.overallStatus !== 'no_rider') {
+      if (analysis.overallStatus !== 'no_rider' && analysis.overallStatus !== 'uncertain') {
         speakAlert({
           text: getVoicePhrase(
             settings.language || 'en',
@@ -116,7 +112,13 @@ export function ImageDetectionPage({ settings, onDetectionComplete, onErrorNotif
         });
       }
       setResult(analysis);
-      await onDetectionComplete(analysis);
+      try {
+        await onDetectionComplete(analysis);
+      } catch (saveErr) {
+        const saveMsg =
+          saveErr instanceof Error ? saveErr.message : 'Unable to save detection to history.';
+        setError(`Detection succeeded, but saving to history failed: ${saveMsg}`);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to analyze uploaded image.';
       setError(msg);
@@ -217,8 +219,14 @@ export function ImageDetectionPage({ settings, onDetectionComplete, onErrorNotif
               </div>
             </div>
 
-            <div className="rounded-lg overflow-hidden bg-slate-950 border border-slate-200 flex items-center justify-center">
+            <div className="relative rounded-lg overflow-hidden bg-slate-950 border border-slate-200 flex items-center justify-center">
               <canvas ref={canvasRef} className="max-w-full max-h-[540px] w-auto h-auto" />
+              {analyzing && (
+                <div className="absolute inset-0 bg-slate-950/65 flex flex-col items-center justify-center gap-2 text-white text-sm font-medium">
+                  <Loader2 className="w-6 h-6 animate-spin" />
+                  <span>Analyzing image with AI model…</span>
+                </div>
+              )}
             </div>
           </div>
         </div>

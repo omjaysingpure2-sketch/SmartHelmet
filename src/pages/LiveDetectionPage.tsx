@@ -25,6 +25,7 @@ import {
   waitForVideoReadyAndPlay,
   type CameraDeviceOption,
 } from '../lib/cameraUtils';
+import { safeApiFetch } from '../lib/apiClient';
 import { drawDetectionsOnCanvas } from '../lib/canvasOverlay';
 import { getVoicePhrase, I18N, LANGUAGE_LABELS } from '../lib/i18n';
 import { ActivityStabilizer, VehicleTracker } from '../lib/vehicleTracker';
@@ -76,6 +77,7 @@ export function LiveDetectionPage({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const snapshotCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const isAnalyzingRef = useRef(false);
   const autoTimerRef = useRef<number | null>(null);
@@ -277,6 +279,19 @@ export function LiveDetectionPage({
     syncOverlaySize();
   }, [result, cameraActive, syncOverlaySize]);
 
+  // Draw the frozen captured snapshot with its matching bounding boxes inside the Last Analyzed Snapshot card
+  useEffect(() => {
+    const canvas = snapshotCanvasRef.current;
+    if (!canvas || !snapshotUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      canvas.width = img.naturalWidth || 640;
+      canvas.height = img.naturalHeight || 360;
+      drawDetectionsOnCanvas(canvas, result, { sourceImage: img });
+    };
+    img.src = snapshotUrl;
+  }, [snapshotUrl, result]);
+
   const handleCameraSwitch = async (newDeviceId: string) => {
     setSelectedDeviceId(newDeviceId);
     if (cameraActive) {
@@ -292,13 +307,34 @@ export function LiveDetectionPage({
 
   const captureAndAnalyze = useCallback(async (options?: { freshManualScan?: boolean }) => {
     const video = videoRef.current;
-    if (!video || !cameraActive || video.readyState < 2 || video.videoWidth === 0 || isAnalyzingRef.current) {
+    const isFreshManual = Boolean(options?.freshManualScan);
+
+    if (isAnalyzingRef.current) {
+      return;
+    }
+    if (!cameraActive || !video) {
+      if (isFreshManual) {
+        setAnalysisError('Start the camera first before capturing a photo.');
+      }
+      return;
+    }
+    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      if (isFreshManual) {
+        setAnalysisError('Camera video frame is not ready yet. Wait a second for live frames and try again.');
+      }
+      return;
+    }
+    if (modelStatus && !modelStatus.available) {
+      const msg =
+        modelStatus.capabilities?.missingSetupMessage ||
+        modelStatus.message ||
+        'AI detection model is not loaded on the server.';
+      setAnalysisError(msg);
       return;
     }
 
-    const isFreshManual = Boolean(options?.freshManualScan);
     if (isFreshManual) {
-      // Clear previous result, snapshot preview, overlay, and temporal window so Scan Again always runs fresh
+      // Clear previous result, snapshot preview, overlay, and temporal window so Capture / Scan Again always runs fresh
       setResult(null);
       setSnapshotUrl(null);
       latestResultRef.current = null;
@@ -308,6 +344,10 @@ export function LiveDetectionPage({
       if (overlayRef.current) {
         const octx = overlayRef.current.getContext('2d');
         octx?.clearRect(0, 0, overlayRef.current.width, overlayRef.current.height);
+      }
+      if (snapshotCanvasRef.current) {
+        const sctx = snapshotCanvasRef.current.getContext('2d');
+        sctx?.clearRect(0, 0, snapshotCanvasRef.current.width, snapshotCanvasRef.current.height);
       }
     }
 
@@ -333,9 +373,12 @@ export function LiveDetectionPage({
       ctx.drawImage(video, 0, 0, cw, ch);
 
       const dataUrl = cap.toDataURL('image/jpeg', 0.86);
+      if (!dataUrl || dataUrl.length < 200 || !dataUrl.startsWith('data:image/jpeg;base64,')) {
+        throw new Error('Captured photo frame was empty. Check that your camera is unobstructed and try again.');
+      }
       setSnapshotUrl(dataUrl);
 
-      const resp = await fetch('/api/detect/frame', {
+      const rawResult = await safeApiFetch<DetectionAnalysisResult>('/api/detect/frame', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -344,14 +387,8 @@ export function LiveDetectionPage({
           confidenceThreshold: settings.confidenceThreshold,
           captureEvidence: settings.captureEvidence,
         }),
+        timeoutMs: 45000,
       });
-
-      const payload = await resp.json();
-      if (!resp.ok) {
-        throw new Error(payload?.error || `Detection server returned HTTP ${resp.status}.`);
-      }
-
-      const rawResult = payload as DetectionAnalysisResult;
       const tracked = trackerRef.current.update(rawResult);
       setActiveTracks(tracked.activeTracks);
       let enriched = stabilizerRef.current.stabilize(tracked.enriched, {
@@ -379,7 +416,7 @@ export function LiveDetectionPage({
             cooldownMs: 1000,
           });
         }
-      } else if (!tracked.isDuplicateViolation) {
+      } else if (enriched.overallStatus !== 'uncertain' && !tracked.isDuplicateViolation) {
         speakAlert({
           text: getVoicePhrase(
             activeLang,
@@ -398,9 +435,15 @@ export function LiveDetectionPage({
         });
       }
 
-      await onDetectionComplete(enriched, {
-        skipDuplicateSave: tracked.isDuplicateViolation,
-      });
+      try {
+        await onDetectionComplete(enriched, {
+          skipDuplicateSave: tracked.isDuplicateViolation,
+        });
+      } catch (saveErr) {
+        const saveMsg =
+          saveErr instanceof Error ? saveErr.message : 'Unable to save detection record.';
+        setAnalysisError(`Detection completed, but saving to history failed: ${saveMsg}`);
+      }
     } catch (err) {
       const raw = err instanceof Error ? err.message : 'Unable to analyze camera frame.';
       const msg =
@@ -415,6 +458,7 @@ export function LiveDetectionPage({
     }
   }, [
     cameraActive,
+    modelStatus,
     onDetectionComplete,
     onErrorNotify,
     settings.captureEvidence,
@@ -726,8 +770,12 @@ export function LiveDetectionPage({
                 onClick={() => captureAndAnalyze({ freshManualScan: true })}
                 className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border border-slate-300 bg-white text-slate-900 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
               >
-                <ScanEye className="w-4 h-4" />
-                {t.camera.capture}
+                {analyzing ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanEye className="w-4 h-4" />}
+                {analyzing
+                  ? t.camera.analyzing
+                  : !snapshotUrl && settings.language === 'en'
+                    ? 'Capture Photo'
+                    : t.camera.capture}
               </button>
 
               <button
@@ -844,13 +892,29 @@ export function LiveDetectionPage({
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-            <h2 className="text-sm font-semibold text-slate-900">{t.camera.lastSnapshot}</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900">{t.camera.lastSnapshot}</h2>
+              {analyzing && snapshotUrl && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Analyzing…
+                </span>
+              )}
+            </div>
             {snapshotUrl ? (
-              <img
-                src={snapshotUrl}
-                alt="Most recent captured camera frame"
-                className="w-full aspect-video object-cover rounded-lg border border-slate-200"
-              />
+              <div className="relative rounded-lg overflow-hidden border border-slate-200 bg-slate-950">
+                <canvas
+                  ref={snapshotCanvasRef}
+                  aria-label="Most recent captured camera frame with bounding boxes"
+                  className="block w-full aspect-video object-contain bg-slate-950"
+                />
+                {analyzing && (
+                  <div className="absolute inset-0 bg-slate-950/55 flex flex-col items-center justify-center gap-1.5 text-white text-xs font-medium">
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                    <span>{t.camera.analyzing}</span>
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="w-full aspect-video rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-xs text-slate-500 p-4 text-center">
                 {t.camera.snapshotEmpty}
@@ -860,7 +924,18 @@ export function LiveDetectionPage({
         </div>
       </div>
 
-      {/* Detailed Detection Verdict & Associations */}
+      {/* Analyzing State & Detailed Detection Verdict */}
+      {analyzing && !result && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex items-center gap-3 text-sm text-slate-700">
+          <Loader2 className="w-5 h-5 animate-spin text-slate-900 shrink-0" />
+          <div>
+            <p className="font-semibold text-slate-900">{t.camera.analyzing}</p>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Running activity recognition, rider verification, helmet compliance, and ANPR on your captured photo.
+            </p>
+          </div>
+        </div>
+      )}
       {result && <DetectionResultCard result={result} language={settings.language} />}
     </div>
   );

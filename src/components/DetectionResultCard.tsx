@@ -63,7 +63,9 @@ export function DetectionResultCard({ result, language = 'en', compact = false }
           <div className="mt-0.5">{statusStyles.icon}</div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium uppercase tracking-wider mb-1">
-              <span className={statusStyles.sub}>{statusStyles.label}</span>
+              <span className={statusStyles.sub}>
+                {result.detectionCategory || statusStyles.label}
+              </span>
               <span className="text-slate-400" aria-hidden="true">·</span>
               <span className={`${statusStyles.sub} font-mono tabular-nums`}>
                 Confidence {result.confidence.toFixed(1)}%
@@ -81,6 +83,38 @@ export function DetectionResultCard({ result, language = 'en', compact = false }
             <p className={`text-base font-semibold leading-snug ${statusStyles.text}`}>
               {verdictText}
             </p>
+            <div className={`text-xs mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 ${statusStyles.sub}`}>
+              <span>
+                <span className="font-semibold">Helmet Status:</span>{' '}
+                {result.helmetStatusSummary ||
+                  (result.noHelmetCount > 0
+                    ? 'No Helmet Detected'
+                    : result.helmetCount > 0
+                      ? 'Helmet Detected'
+                      : result.overallStatus === 'uncertain'
+                        ? 'Uncertain'
+                        : 'Not Applicable')}
+              </span>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span>
+                <span className="font-semibold">Rider Status:</span>{' '}
+                {result.riderStatusSummary ||
+                  (result.riderCount > 0
+                    ? 'Verified Rider'
+                    : result.pedestriansIgnored > 0
+                      ? 'Not a Rider'
+                      : 'No Rider')}
+              </span>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span>
+                <span className="font-semibold">Detected People:</span>{' '}
+                <span className="font-mono tabular-nums">
+                  {typeof result.personCount === 'number'
+                    ? result.personCount
+                    : result.riderCount + result.pedestriansIgnored}
+                </span>
+              </span>
+            </div>
             {result.ridingSummary && (
               <p className={`text-sm mt-1.5 ${statusStyles.sub}`}>{result.ridingSummary}</p>
             )}
@@ -243,7 +277,12 @@ export function DetectionResultCard({ result, language = 'en', compact = false }
                   <tbody className="divide-y divide-slate-100">
                     {result.riders.map((r) => (
                       <tr key={r.id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-2.5 font-mono text-xs text-slate-900">{r.id}</td>
+                        <td className="px-4 py-2.5 font-mono text-xs text-slate-900">
+                          {r.id}{' '}
+                          <span className="font-sans text-[11px] text-slate-500 capitalize">
+                            ({r.role || 'rider'})
+                          </span>
+                        </td>
                         <td className="px-4 py-2.5 font-mono text-xs text-slate-600">
                           {r.trackingId || r.vehicleId || 'Close-up'}
                         </td>
@@ -327,7 +366,7 @@ export function DetectionResultCard({ result, language = 'en', compact = false }
         <span className="mx-2 text-slate-300" aria-hidden="true">·</span>
         Scene: <span className="capitalize">{result.sceneQuality.replace('_', ' ')}</span>
         <span className="mx-2 text-slate-300" aria-hidden="true">·</span>
-        {new Date(result.timestampIso).toLocaleString()}
+        Detected: <span className="font-mono text-slate-700">{new Date(result.timestampIso).toLocaleString()}</span>
       </p>
     </div>
   );

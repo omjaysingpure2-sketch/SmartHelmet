@@ -34,8 +34,9 @@ function resolveActivityKey(
   if (lower.includes('standing')) return 'standingSafe';
   if (lower.includes('running')) return 'runningSafe';
   if (lower.includes('walking')) return 'walkingSafe';
+  if (lower.includes('person detected') && lower.includes('no helmet violation')) return 'walkingSafe';
   if (lower.includes('bicycle')) return 'bicycleSafe';
-  if (lower.includes('unknown activity')) return 'unknownActivity';
+  if (lower.includes('unknown activity') || lower.includes('unable to confirm')) return 'unknownActivity';
   return 'pedestrianSafe';
 }
 

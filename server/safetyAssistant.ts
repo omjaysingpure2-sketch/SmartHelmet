@@ -1,7 +1,18 @@
 import { GoogleGenAI } from '@google/genai';
 import type { AppLanguage } from '../src/types/detection.ts';
 
-export const SAFETY_CHAT_MODEL = 'gemini-helium';
+export const SAFETY_CHAT_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_CHAT_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+
+function isRateLimitError(err: unknown): boolean {
+  const raw = String(err instanceof Error ? err.message : err).toLowerCase();
+  return (
+    raw.includes('429') ||
+    raw.includes('rate limit') ||
+    raw.includes('quota') ||
+    raw.includes('resource_exhausted')
+  );
+}
 
 let cachedClient: GoogleGenAI | null = null;
 
@@ -131,24 +142,43 @@ RESPONSE FORMAT:
   }
   transcriptParts.push(`User question: ${cleanMessage}`);
 
-  const interaction = await ai.interactions.create({
-    model: SAFETY_CHAT_MODEL,
-    system_instruction: systemInstruction,
-    input: transcriptParts.join('\n'),
-    generation_config: {
-      thinking_level: 'low',
-    },
-    store: false,
-  });
+  let reply = '';
+  let usedModel: string = SAFETY_CHAT_MODEL;
+  let lastError: unknown = null;
 
-  const reply = interaction.output_text?.trim();
+  for (const candidateModel of FALLBACK_CHAT_MODELS) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: candidateModel,
+        system_instruction: systemInstruction,
+        input: transcriptParts.join('\n'),
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+
+      reply = interaction.output_text?.trim() || '';
+      usedModel = candidateModel;
+      if (reply) break;
+      lastError = new Error('The AI Road Safety Assistant returned an empty response. Please try again.');
+    } catch (err) {
+      lastError = err;
+      if (!isRateLimitError(err)) {
+        throw err;
+      }
+    }
+  }
+
   if (!reply) {
-    throw new Error('The AI Road Safety Assistant returned an empty response. Please try again.');
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('The AI Road Safety Assistant returned an empty response. Please try again.');
   }
 
   return {
     reply,
-    model: SAFETY_CHAT_MODEL,
+    model: usedModel,
     language,
   };
 }

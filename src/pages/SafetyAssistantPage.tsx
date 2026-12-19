@@ -14,6 +14,7 @@ import {
   Sparkles,
   Volume2,
 } from 'lucide-react';
+import { safeApiFetch } from '../lib/apiClient';
 import {
   buildPersonalizedRecommendations,
   computeRealDetectionStats,
@@ -265,7 +266,7 @@ export function SafetyAssistantPage({
         .slice(-6)
         .map((m) => ({ role: m.role, content: m.content }));
 
-      const resp = await fetch('/api/safety/chat', {
+      const payload = await safeApiFetch<{ reply?: string }>('/api/safety/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -275,11 +276,6 @@ export function SafetyAssistantPage({
           statsSummary: detections.length > 0 ? stats : null,
         }),
       });
-
-      const payload = await resp.json();
-      if (!resp.ok) {
-        throw new Error(payload?.error || `Assistant server returned HTTP ${resp.status}.`);
-      }
 
       const replyText = String(payload.reply || '').trim();
       setMessages((prev) => [

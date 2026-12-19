@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, FileVideo, Loader2, ScanEye, Trash2 } from 'lucide-react';
 import { DetectionResultCard } from '../components/DetectionResultCard';
+import { safeApiFetch } from '../lib/apiClient';
 import { drawDetectionsOnCanvas } from '../lib/canvasOverlay';
 import { getVoicePhrase, I18N } from '../lib/i18n';
 import { captureGpsLocationOnce, speakAlert } from '../lib/voiceAndGps';
@@ -145,7 +146,7 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
       setFramePreviews(frames.map((f) => f.dataUrl));
 
       setProgressText(`Analyzing ${frames.length} video frame(s) with AI model…`);
-      const resp = await fetch('/api/detect/video', {
+      const data = await safeApiFetch<VideoDetectionSummary>('/api/detect/video', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -157,14 +158,8 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
           confidenceThreshold: settings.confidenceThreshold,
           captureEvidence: settings.captureEvidence,
         }),
+        timeoutMs: 120000,
       });
-
-      const payload = await resp.json();
-      if (!resp.ok) {
-        throw new Error(payload?.error || `Video analysis failed (HTTP ${resp.status}).`);
-      }
-
-      const data = payload as VideoDetectionSummary;
       setSummary(data);
       setActiveFrameIdx(0);
 
@@ -178,7 +173,7 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
           const gps = await captureGpsLocationOnce(true);
           representative = { ...representative, gps };
         }
-        if (representative.overallStatus !== 'no_rider') {
+        if (representative.overallStatus !== 'no_rider' && representative.overallStatus !== 'uncertain') {
           speakAlert({
             text: getVoicePhrase(
               settings.language || 'en',
@@ -196,7 +191,13 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
             cooldownMs: 1000,
           });
         }
-        await onDetectionComplete(representative);
+        try {
+          await onDetectionComplete(representative);
+        } catch (saveErr) {
+          const saveMsg =
+            saveErr instanceof Error ? saveErr.message : 'Unable to save video detection record.';
+          setError(`Video analysis succeeded, but saving to history failed: ${saveMsg}`);
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to analyze uploaded video.';
