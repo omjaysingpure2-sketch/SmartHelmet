@@ -1,0 +1,170 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated operator or admin user profile with PII isolated to owner and admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "organization": { "type": "string", "maxLength": 120 },
+        "siteLabel": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["operator", "admin"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt", "updatedAt"]
+    },
+    "DetectionRecord": {
+      "title": "DetectionRecord",
+      "description": "Saved real AI helmet and triple-riding detection event linked to an owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "source": { "type": "string", "enum": ["live_camera", "image_upload", "video_upload"] },
+        "vehicleType": { "type": "string", "enum": ["motorcycle", "scooter", "bicycle", "none", "multiple", "unknown"] },
+        "riderCount": { "type": "integer" },
+        "helmetCount": { "type": "integer" },
+        "noHelmetCount": { "type": "integer" },
+        "uncertainCount": { "type": "integer" },
+        "pedestriansIgnored": { "type": "integer" },
+        "motorcycleCount": { "type": "integer" },
+        "scooterCount": { "type": "integer" },
+        "singleRidingCount": { "type": "integer" },
+        "doubleRidingCount": { "type": "integer" },
+        "tripleRiding": { "type": "boolean" },
+        "overallStatus": { "type": "string", "enum": ["safe", "warning", "uncertain", "no_rider", "pedestrian_only"] },
+        "violationType": { "type": "string", "enum": ["none", "no_helmet", "triple_riding", "multiple", "uncertain"] },
+        "confidence": { "type": "number" },
+        "sceneQuality": { "type": "string", "enum": ["clear", "low_light", "occluded", "no_rider"] },
+        "ledCommand": { "type": "string", "enum": ["SAFE", "WARNING", "UNCERTAIN"] },
+        "message": { "type": "string", "maxLength": 320 },
+        "evidenceUrl": { "type": "string", "maxLength": 320 },
+        "plateNumber": { "type": "string", "maxLength": 40 },
+        "plateRecognized": { "type": "boolean" },
+        "plateConfidence": { "type": "number" },
+        "trackingId": { "type": "string", "maxLength": 80 },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "locationStatus": { "type": "string", "maxLength": 120 },
+        "timestampIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "source",
+        "vehicleType",
+        "riderCount",
+        "helmetCount",
+        "noHelmetCount",
+        "uncertainCount",
+        "pedestriansIgnored",
+        "tripleRiding",
+        "overallStatus",
+        "violationType",
+        "confidence",
+        "sceneQuality",
+        "ledCommand",
+        "message",
+        "timestampIso",
+        "createdAt"
+      ]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "User-scoped safety alert, hardware status, camera, or detection error notification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": {
+          "type": "string",
+          "enum": ["helmet_safe", "no_helmet", "triple_riding", "violation_saved", "hardware_connected", "hardware_disconnected", "camera_error", "ai_error", "uncertain"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 320 },
+        "severity": { "type": "string", "enum": ["safe", "warning", "uncertain", "info"] },
+        "read": { "type": "boolean" },
+        "timestampIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "type", "title", "message", "severity", "read", "timestampIso", "createdAt"]
+    },
+    "HardwareConfig": {
+      "title": "HardwareConfig",
+      "description": "ESP32-S3 Wi-Fi LED controller connection configuration for a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "deviceIp": { "type": "string", "maxLength": 120 },
+        "communicationMode": { "type": "string", "enum": ["http_poll", "http_push"] },
+        "autoSyncAlerts": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "deviceName", "communicationMode", "autoSyncAlerts", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Per-user AI detection thresholds and monitoring preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "confidenceThreshold": { "type": "number" },
+        "captureEvidence": { "type": "boolean" },
+        "autoSaveDetections": { "type": "boolean" },
+        "autoAnalyzeIntervalSec": { "type": "integer" },
+        "browserNotifications": { "type": "boolean" },
+        "voiceAlertsEnabled": { "type": "boolean" },
+        "gpsEnabled": { "type": "boolean" },
+        "language": { "type": "string", "enum": ["en", "hi", "mr"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "confidenceThreshold", "captureEvidence", "autoSaveDetections", "autoAnalyzeIntervalSec", "browserNotifications", "updatedAt"]
+    },
+    "FeedbackMessage": {
+      "title": "FeedbackMessage",
+      "description": "Contact and project feedback submission.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "email", "subject", "message", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles accessible only to owner and admins."
+    },
+    "/detections/{detectionId}": {
+      "schema": { "$ref": "#/entities/DetectionRecord" },
+      "description": "Helmet, rider, and triple-riding detection records scoped by ownerId."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Safety, hardware, and system notifications scoped by ownerId."
+    },
+    "/hardwareConfigs/{userId}": {
+      "schema": { "$ref": "#/entities/HardwareConfig" },
+      "description": "ESP32-S3 Wi-Fi hardware settings for the authenticated user."
+    },
+    "/userSettings/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Detection threshold and alert preferences per user."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/FeedbackMessage" },
+      "description": "Contact form messages submitted by signed-in users."
+    }
+  }
+}

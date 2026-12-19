@@ -1,0 +1,6 @@
+{
+  "name": "HelmGuard AI",
+  "description": "AI-based smart helmet detection, triple-riding monitoring, and ESP32-S3 LED safety alert dashboard with laptop/mobile camera support and image/video analysis.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

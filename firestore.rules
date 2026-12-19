@@ -1,0 +1,282 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net — default deny all reads and writes
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===== Primitive Helpers =====
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'kripsworker@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // ===== Validation Blueprints (no resource/diff inside helpers) =====
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'organization', 'siteLabel', 'role', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && (!('organization' in data) || (data.organization is string && data.organization.size() <= 120))
+        && (!('siteLabel' in data) || (data.siteLabel is string && data.siteLabel.size() <= 120))
+        && data.role in ['operator', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDetectionRecord(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'source', 'vehicleType', 'riderCount',
+          'helmetCount', 'noHelmetCount', 'uncertainCount', 'pedestriansIgnored',
+          'tripleRiding', 'overallStatus', 'violationType', 'confidence',
+          'sceneQuality', 'ledCommand', 'message', 'timestampIso', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'source', 'vehicleType', 'riderCount',
+          'helmetCount', 'noHelmetCount', 'uncertainCount', 'pedestriansIgnored',
+          'motorcycleCount', 'scooterCount', 'singleRidingCount', 'doubleRidingCount',
+          'tripleRiding', 'overallStatus', 'violationType', 'confidence',
+          'sceneQuality', 'ledCommand', 'message', 'evidenceUrl',
+          'plateNumber', 'plateRecognized', 'plateConfidence',
+          'trackingId', 'latitude', 'longitude', 'locationStatus',
+          'timestampIso', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.source in ['live_camera', 'image_upload', 'video_upload']
+        && data.vehicleType in ['motorcycle', 'scooter', 'bicycle', 'none', 'multiple', 'unknown']
+        && data.riderCount is int && data.riderCount >= 0 && data.riderCount <= 100
+        && data.helmetCount is int && data.helmetCount >= 0 && data.helmetCount <= 100
+        && data.noHelmetCount is int && data.noHelmetCount >= 0 && data.noHelmetCount <= 100
+        && data.uncertainCount is int && data.uncertainCount >= 0 && data.uncertainCount <= 100
+        && data.pedestriansIgnored is int && data.pedestriansIgnored >= 0 && data.pedestriansIgnored <= 200
+        && (!('motorcycleCount' in data) || (data.motorcycleCount is int && data.motorcycleCount >= 0 && data.motorcycleCount <= 100))
+        && (!('scooterCount' in data) || (data.scooterCount is int && data.scooterCount >= 0 && data.scooterCount <= 100))
+        && (!('singleRidingCount' in data) || (data.singleRidingCount is int && data.singleRidingCount >= 0 && data.singleRidingCount <= 100))
+        && (!('doubleRidingCount' in data) || (data.doubleRidingCount is int && data.doubleRidingCount >= 0 && data.doubleRidingCount <= 100))
+        && data.tripleRiding is bool
+        && data.overallStatus in ['safe', 'warning', 'uncertain', 'no_rider', 'pedestrian_only']
+        && data.violationType in ['none', 'no_helmet', 'triple_riding', 'multiple', 'uncertain']
+        && (data.confidence is int || data.confidence is float) && data.confidence >= 0 && data.confidence <= 100
+        && data.sceneQuality in ['clear', 'low_light', 'occluded', 'no_rider']
+        && data.ledCommand in ['SAFE', 'WARNING', 'UNCERTAIN']
+        && data.message is string && data.message.size() <= 320
+        && (!('evidenceUrl' in data) || (data.evidenceUrl is string && data.evidenceUrl.size() <= 320))
+        && (!('plateNumber' in data) || (data.plateNumber is string && data.plateNumber.size() <= 40))
+        && (!('plateRecognized' in data) || data.plateRecognized is bool)
+        && (!('plateConfidence' in data) || ((data.plateConfidence is int || data.plateConfidence is float) && data.plateConfidence >= 0 && data.plateConfidence <= 100))
+        && (!('trackingId' in data) || (data.trackingId is string && data.trackingId.size() <= 80))
+        && (!('latitude' in data) || ((data.latitude is int || data.latitude is float) && data.latitude >= -90 && data.latitude <= 90))
+        && (!('longitude' in data) || ((data.longitude is int || data.longitude is float) && data.longitude >= -180 && data.longitude <= 180))
+        && (!('locationStatus' in data) || (data.locationStatus is string && data.locationStatus.size() <= 120))
+        && data.timestampIso is string && data.timestampIso.size() >= 1 && data.timestampIso.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'type', 'title', 'message', 'severity', 'read', 'timestampIso', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'type', 'title', 'message', 'severity', 'read', 'timestampIso', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.type in [
+          'helmet_safe', 'no_helmet', 'triple_riding', 'violation_saved',
+          'hardware_connected', 'hardware_disconnected', 'camera_error', 'ai_error', 'uncertain'
+        ]
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 320
+        && data.severity in ['safe', 'warning', 'uncertain', 'info']
+        && data.read is bool
+        && data.timestampIso is string && data.timestampIso.size() >= 1 && data.timestampIso.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    function isValidHardwareConfig(data, uid) {
+      return data.keys().hasAll(['ownerId', 'deviceName', 'communicationMode', 'autoSyncAlerts', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'deviceName', 'deviceIp', 'communicationMode', 'autoSyncAlerts', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == uid && isValidId(data.ownerId)
+        && data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80
+        && (!('deviceIp' in data) || (data.deviceIp is string && data.deviceIp.size() <= 120))
+        && data.communicationMode in ['http_poll', 'http_push']
+        && data.autoSyncAlerts is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data, uid) {
+      return data.keys().hasAll([
+          'ownerId', 'confidenceThreshold', 'captureEvidence',
+          'autoSaveDetections', 'autoAnalyzeIntervalSec', 'browserNotifications', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'confidenceThreshold', 'captureEvidence',
+          'autoSaveDetections', 'autoAnalyzeIntervalSec', 'browserNotifications',
+          'voiceAlertsEnabled', 'gpsEnabled', 'language', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == uid && isValidId(data.ownerId)
+        && (data.confidenceThreshold is int || data.confidenceThreshold is float)
+        && data.confidenceThreshold >= 30 && data.confidenceThreshold <= 95
+        && data.captureEvidence is bool
+        && data.autoSaveDetections is bool
+        && data.autoAnalyzeIntervalSec is int && data.autoAnalyzeIntervalSec >= 2 && data.autoAnalyzeIntervalSec <= 30
+        && data.browserNotifications is bool
+        && (!('voiceAlertsEnabled' in data) || data.voiceAlertsEnabled is bool)
+        && (!('gpsEnabled' in data) || data.gpsEnabled is bool)
+        && (!('language' in data) || data.language in ['en', 'hi', 'mr'])
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFeedback(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'email', 'subject', 'message', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'email', 'subject', 'message', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 1200
+        && data.createdAt is timestamp;
+    }
+
+    // ===== Collections =====
+
+    // Admins registry (read own doc or by admin; client writes prohibited)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Users (PII strictly restricted to owner or admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().role == 'operator'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'organization', 'siteLabel', 'updatedAt']))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'organization', 'siteLabel', 'role', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Detections (strictly owner-scoped or admin)
+    match /detections/{detectionId} {
+      allow get: if isValidId(detectionId) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow list: if isSignedIn() && (isAdmin() || resource.data.ownerId == request.auth.uid);
+      allow create: if isVerified() && isValidId(detectionId)
+        && isValidDetectionRecord(incoming())
+        && incoming().id == detectionId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(detectionId)
+        && (isAdmin() || existing().ownerId == request.auth.uid);
+    }
+
+    // Notifications (strictly owner-scoped or admin)
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow list: if isSignedIn() && (isAdmin() || resource.data.ownerId == request.auth.uid);
+      allow create: if isVerified() && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().id == notificationId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isVerified() && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().timestampIso == existing().timestampIso
+        && (isAdmin() || (existing().ownerId == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read'])));
+      allow delete: if isVerified() && isValidId(notificationId)
+        && (isAdmin() || existing().ownerId == request.auth.uid);
+    }
+
+    // Hardware Configs (ESP32-S3 settings per user)
+    match /hardwareConfigs/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId)
+        && isOwner(userId)
+        && isValidHardwareConfig(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId)
+        && isValidHardwareConfig(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && (isOwner(userId) || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'deviceIp', 'communicationMode', 'autoSyncAlerts', 'updatedAt']);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // User Settings (detection preferences per user)
+    match /userSettings/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserSettings(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId)
+        && isValidUserSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && (isOwner(userId) || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'confidenceThreshold', 'captureEvidence', 'autoSaveDetections',
+          'autoAnalyzeIntervalSec', 'browserNotifications',
+          'voiceAlertsEnabled', 'gpsEnabled', 'language', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Feedback / Contact messages
+    match /feedback/{feedbackId} {
+      allow get: if isValidId(feedbackId) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(feedbackId)
+        && isValidFeedback(incoming())
+        && incoming().id == feedbackId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(feedbackId) && isAdmin();
+    }
+  }
+}

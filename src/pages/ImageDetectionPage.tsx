@@ -1,0 +1,237 @@
+import { useEffect, useRef, useState } from 'react';
+import { AlertCircle, ImageUp, Loader2, ScanEye, Trash2 } from 'lucide-react';
+import { DetectionResultCard } from '../components/DetectionResultCard';
+import { drawDetectionsOnCanvas } from '../lib/canvasOverlay';
+import { getVoicePhrase, I18N } from '../lib/i18n';
+import { captureGpsLocationOnce, speakAlert } from '../lib/voiceAndGps';
+import type { DetectionAnalysisResult, NotificationType, UserSettingsData } from '../types/detection';
+
+interface Props {
+  settings: UserSettingsData;
+  onDetectionComplete: (result: DetectionAnalysisResult) => Promise<void>;
+  onErrorNotify: (type: NotificationType, title: string, message: string) => void;
+}
+
+export function ImageDetectionPage({ settings, onDetectionComplete, onErrorNotify }: Props) {
+  const t = I18N[settings.language || 'en'];
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<DetectionAnalysisResult | null>(null);
+
+  // Clean up object URLs on unmount or replace
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  // Draw preview image + real bounding boxes onto canvas
+  useEffect(() => {
+    if (!previewUrl || !canvasRef.current) return;
+    const canvas = canvasRef.current;
+    const img = new Image();
+    img.onload = () => {
+      const maxW = 1280;
+      const scale = Math.min(1, maxW / img.naturalWidth);
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      drawDetectionsOnCanvas(canvas, result, { sourceImage: img });
+    };
+    img.src = previewUrl;
+  }, [previewUrl, result]);
+
+  const handleFileSelected = (file: File | undefined) => {
+    if (!file) return;
+    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(file.type)) {
+      setError('Unsupported image format. Please choose a JPG, JPEG, PNG, or WEBP file.');
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError('Image file exceeds the 15 MB size limit.');
+      return;
+    }
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setSelectedFile(file);
+    setPreviewUrl(URL.createObjectURL(file));
+    setResult(null);
+    setError(null);
+  };
+
+  const clearImage = () => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setSelectedFile(null);
+    setPreviewUrl(null);
+    setResult(null);
+    setError(null);
+    if (inputRef.current) inputRef.current.value = '';
+  };
+
+  const handleAnalyze = async () => {
+    if (!selectedFile) return;
+    setAnalyzing(true);
+    setError(null);
+
+    try {
+      const formData = new FormData();
+      formData.append('file', selectedFile);
+      formData.append('confidenceThreshold', String(settings.confidenceThreshold));
+      formData.append('captureEvidence', String(settings.captureEvidence));
+
+      const resp = await fetch('/api/detect/image', {
+        method: 'POST',
+        body: formData,
+      });
+
+      const payload = await resp.json();
+      if (!resp.ok) {
+        throw new Error(payload?.error || `Detection failed (HTTP ${resp.status}).`);
+      }
+
+      let analysis = payload as DetectionAnalysisResult;
+      if (analysis.overallStatus === 'warning' && settings.gpsEnabled) {
+        const gps = await captureGpsLocationOnce(true);
+        analysis = { ...analysis, gps };
+      }
+      if (analysis.overallStatus !== 'no_rider') {
+        speakAlert({
+          text: getVoicePhrase(
+            settings.language || 'en',
+            analysis.overallStatus,
+            analysis.violationType,
+            {
+              fallbackMessage: analysis.message,
+              plateNumber: analysis.plateNumber,
+              plateRecognized: analysis.plateRecognized,
+            }
+          ),
+          alertKey: `img:${analysis.detectionId}`,
+          language: settings.language || 'en',
+          enabled: settings.voiceAlertsEnabled,
+          cooldownMs: 1000,
+        });
+      }
+      setResult(analysis);
+      await onDetectionComplete(analysis);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to analyze uploaded image.';
+      setError(msg);
+      onErrorNotify('ai_error', 'Image Detection Error', msg);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
+          {t.nav.image}
+        </h1>
+        <p className="text-sm text-slate-600 mt-1">
+          Select JPG, JPEG, PNG, or WEBP images directly from your laptop or phone storage. Works
+          independently of the live camera.
+        </p>
+      </div>
+
+      {/* Hidden standard file input compatible with desktop and mobile pickers */}
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => handleFileSelected(e.target.files?.[0])}
+      />
+
+      {!previewUrl ? (
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            handleFileSelected(e.dataTransfer.files?.[0]);
+          }}
+          className="bg-white border-2 border-dashed border-slate-300 rounded-xl p-10 sm:p-14 text-center space-y-4"
+        >
+          <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center mx-auto">
+            <ImageUp className="w-6 h-6" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-slate-900">Upload a road or rider image</h2>
+            <p className="text-sm text-slate-500 max-w-md mx-auto">
+              Drag and drop here, or click below to open your Windows file explorer or mobile photo
+              gallery.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => inputRef.current?.click()}
+            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition-colors"
+          >
+            <ImageUp className="w-4 h-4" />
+            {t.camera.uploadImage}
+          </button>
+          <p className="text-xs text-slate-400">Supported: JPG, JPEG, PNG, WEBP · Max 15 MB</p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-slate-900 truncate">
+                  {selectedFile?.name}
+                </p>
+                <p className="text-xs text-slate-500 font-mono tabular-nums">
+                  {selectedFile ? `${(selectedFile.size / 1024).toFixed(1)} KB` : ''}
+                  {result ? ` · Annotated with ${result.riders.length} rider(s)` : ' · Ready to analyze'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => inputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-lg text-slate-800 bg-white hover:bg-slate-50 transition-colors whitespace-nowrap"
+                >
+                  Replace Image
+                </button>
+                <button
+                  type="button"
+                  onClick={clearImage}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-slate-300 rounded-lg text-red-700 bg-white hover:bg-red-50 transition-colors whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Remove
+                </button>
+                <button
+                  type="button"
+                  disabled={analyzing}
+                  onClick={handleAnalyze}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  {analyzing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ScanEye className="w-3.5 h-3.5" />}
+                  {analyzing ? 'Analyzing…' : 'Detect Helmets & Riders'}
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-lg overflow-hidden bg-slate-950 border border-slate-200 flex items-center justify-center">
+              <canvas ref={canvasRef} className="max-w-full max-h-[540px] w-auto h-auto" />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="flex items-start gap-2.5 p-4 rounded-xl bg-red-50 border border-red-200 text-sm text-red-800">
+          <AlertCircle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {result && <DetectionResultCard result={result} language={settings.language} />}
+    </div>
+  );
+}
