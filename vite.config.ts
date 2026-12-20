@@ -74,7 +74,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: process.env.DISABLE_HMR !== 'true',
           type: 'module',
         },
       }),
@@ -96,6 +96,38 @@ export default defineConfig(() => {
           }
         },
       },
+      // In Vite 8, @vite/client still calls transport.connect() on load even when
+      // both server.hmr and server.ws are false. Skip that connection only when
+      // DISABLE_HMR=true so dev styling/exports keep working with zero dead WS errors.
+      {
+        name: 'skip-vite-ws-when-hmr-disabled',
+        apply: 'serve',
+        transform(code: string, id: string) {
+          if (process.env.DISABLE_HMR !== 'true') {
+            return null;
+          }
+          const normalizedId = id.replace(/\\/g, '/').split('?')[0];
+          if (!normalizedId.endsWith('/vite/dist/client/client.mjs') && normalizedId !== '/@vite/client') {
+            return null;
+          }
+          const connectTarget = 'transport.connect(createHMRHandler(handleMessage));';
+          const sendTarget = 'else throw new SendBeforeConnectError("send was called before connect");';
+          let updated = code;
+          if (updated.includes(connectTarget)) {
+            updated = updated.replace(connectTarget, '/* Vite HMR WebSocket disabled (DISABLE_HMR=true) */');
+          }
+          if (updated.includes(sendTarget)) {
+            updated = updated.replace(sendTarget, 'else return;');
+          }
+          if (updated === code) {
+            return null;
+          }
+          return {
+            code: updated,
+            map: null,
+          };
+        },
+      },
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
@@ -109,9 +141,11 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
+      // HMR and its WebSocket server are disabled in AI Studio via DISABLE_HMR=true.
+      // In Vite 8, `hmr: false` alone leaves `server.ws` active on port 24678, which
+      // causes @vite/client WebSocket errors behind a single-port HTTPS reverse proxy.
       hmr: process.env.DISABLE_HMR !== 'true',
+      ws: process.env.DISABLE_HMR === 'true' ? (false as const) : undefined,
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
