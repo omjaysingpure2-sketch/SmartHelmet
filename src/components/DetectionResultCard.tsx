@@ -118,6 +118,12 @@ export function DetectionResultCard({ result, language = 'en', compact = false }
             {result.ridingSummary && (
               <p className={`text-sm mt-1.5 ${statusStyles.sub}`}>{result.ridingSummary}</p>
             )}
+            {result.imageQuality && result.imageQuality !== 'sharp' && (
+              <p className="text-xs mt-2 font-medium text-amber-800">
+                Quality check ({result.imageQuality.replace('_', ' ')}):{' '}
+                {result.qualityWarning || 'Frame clarity is reduced; low-confidence headwear is marked Uncertain.'}
+              </p>
+            )}
           </div>
         </div>
       </div>
@@ -307,6 +313,11 @@ export function DetectionResultCard({ result, language = 'en', compact = false }
                           {r.confidence.toFixed(1)}%
                         </td>
                         <td className="px-4 py-2.5 text-xs text-slate-600 max-w-xs">
+                          {r.headwearType && (
+                            <span className="inline-block mr-1.5 font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                              {r.headwearType.replace(/_/g, ' ')}
+                            </span>
+                          )}
                           {r.warning || r.reasoning || 'Clear visual confirmation.'}
                         </td>
                       </tr>

@@ -5,6 +5,7 @@ import {
   CameraOff,
   CheckCircle2,
   FileVideo,
+  Focus,
   ImageUp,
   Loader2,
   Play,
@@ -13,6 +14,7 @@ import {
   Square,
   Volume2,
   VolumeX,
+  ZoomIn,
 } from 'lucide-react';
 import { DetectionResultCard } from '../components/DetectionResultCard';
 import {
@@ -104,6 +106,15 @@ export function LiveDetectionPage({
   const [result, setResult] = useState<DetectionAnalysisResult | null>(null);
   const [activeTracks, setActiveTracks] = useState(0);
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [zoomRange, setZoomRange] = useState<{ min: number; max: number; step: number }>({
+    min: 1,
+    max: 3,
+    step: 0.1,
+  });
+  const [zoomMode, setZoomMode] = useState<'hardware' | 'digital'>('digital');
+  const [autofocusSupported, setAutofocusSupported] = useState(false);
+  const [autofocusEnabled, setAutofocusEnabled] = useState(true);
 
   useEffect(() => {
     latestResultRef.current = result;
@@ -141,6 +152,11 @@ export function LiveDetectionPage({
     setCameraLoading(false);
     setResolution('');
     setCameraStatusMsg(null);
+    setZoom(1);
+    setZoomRange({ min: 1, max: 3, step: 0.1 });
+    setZoomMode('digital');
+    setAutofocusSupported(false);
+    setAutofocusEnabled(true);
     trackerRef.current.reset();
     stabilizerRef.current.reset();
     setActiveTracks(0);
@@ -230,9 +246,43 @@ export function LiveDetectionPage({
         setCameraActive(true);
 
         const activeTrack = stream.getVideoTracks()[0];
-        const activeSettings = activeTrack?.getSettings();
+        const activeSettings = (activeTrack?.getSettings?.() ?? {}) as Record<string, unknown>;
+        const activeCaps = (activeTrack?.getCapabilities?.() ?? {}) as Record<string, unknown>;
+
+        const zoomCap = activeCaps.zoom as { min?: number; max?: number; step?: number } | undefined;
+        if (
+          zoomCap &&
+          typeof zoomCap.min === 'number' &&
+          typeof zoomCap.max === 'number' &&
+          zoomCap.max > zoomCap.min
+        ) {
+          const step = typeof zoomCap.step === 'number' && zoomCap.step > 0 ? zoomCap.step : 0.1;
+          const initialZoom =
+            typeof activeSettings.zoom === 'number'
+              ? Math.min(zoomCap.max, Math.max(zoomCap.min, activeSettings.zoom))
+              : zoomCap.min;
+          setZoomMode('hardware');
+          setZoomRange({ min: zoomCap.min, max: zoomCap.max, step });
+          setZoom(initialZoom);
+        } else {
+          setZoomMode('digital');
+          setZoomRange({ min: 1, max: 3, step: 0.1 });
+          setZoom(1);
+        }
+
+        const focusModes = activeCaps.focusMode;
+        if (Array.isArray(focusModes) && focusModes.includes('continuous')) {
+          setAutofocusSupported(true);
+          setAutofocusEnabled(activeSettings.focusMode !== 'manual');
+        } else {
+          setAutofocusSupported(false);
+          setAutofocusEnabled(true);
+        }
+
         const activeLabel = activeTrack?.label || (mobile ? 'Phone Camera' : 'Laptop Webcam');
-        await refreshCameraList(activeSettings?.deviceId || null);
+        await refreshCameraList(
+          typeof activeSettings.deviceId === 'string' ? activeSettings.deviceId : null
+        );
 
         setCameraStatusMsg(`${t.camera.readyPrefix} · ${activeLabel} (${dims.width}×${dims.height})`);
         syncOverlaySize();
@@ -305,6 +355,42 @@ export function LiveDetectionPage({
     await startCamera(undefined, mode);
   };
 
+  const handleZoomChange = useCallback(
+    async (rawVal: number) => {
+      const clamped = Math.min(zoomRange.max, Math.max(zoomRange.min, rawVal));
+      setZoom(clamped);
+      if (zoomMode !== 'hardware') return;
+      const track = streamRef.current?.getVideoTracks?.()[0];
+      if (!track?.applyConstraints) return;
+      try {
+        await track.applyConstraints({
+          advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+        });
+      } catch (err) {
+        console.warn('Hardware zoom constraint failed; falling back to digital zoom:', err);
+        setZoomMode('digital');
+        setZoomRange({ min: 1, max: 3, step: 0.1 });
+        setZoom(Math.min(3, Math.max(1, clamped)));
+      }
+    },
+    [zoomMode, zoomRange.max, zoomRange.min]
+  );
+
+  const handleToggleAutofocus = useCallback(async () => {
+    if (!autofocusSupported) return;
+    const track = streamRef.current?.getVideoTracks?.()[0];
+    if (!track?.applyConstraints) return;
+    const nextEnabled = !autofocusEnabled;
+    try {
+      await track.applyConstraints({
+        advanced: [{ focusMode: nextEnabled ? 'continuous' : 'manual' } as MediaTrackConstraintSet],
+      });
+      setAutofocusEnabled(nextEnabled);
+    } catch (err) {
+      console.warn('Autofocus mode toggle failed:', err);
+    }
+  }, [autofocusEnabled, autofocusSupported]);
+
   const captureAndAnalyze = useCallback(async (options?: { freshManualScan?: boolean }) => {
     const video = videoRef.current;
     const isFreshManual = Boolean(options?.freshManualScan);
@@ -358,7 +444,10 @@ export function LiveDetectionPage({
     try {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
-      const scale = Math.min(1, 1024 / vw);
+      // Speed tuning: lighter payload on continuous auto-scans, full crispness on manual snapshots (ANPR)
+      const maxDim = isFreshManual ? 1024 : 768;
+      const jpegQuality = isFreshManual ? 0.86 : 0.78;
+      const scale = Math.min(1, maxDim / vw);
       const cw = Math.round(vw * scale);
       const ch = Math.round(vh * scale);
 
@@ -370,9 +459,17 @@ export function LiveDetectionPage({
       cap.height = ch;
       const ctx = cap.getContext('2d');
       if (!ctx) throw new Error('Unable to read video frame canvas.');
-      ctx.drawImage(video, 0, 0, cw, ch);
+      if (zoomMode === 'digital' && zoom > 1.01) {
+        const sw = vw / zoom;
+        const sh = vh / zoom;
+        const sx = (vw - sw) / 2;
+        const sy = (vh - sh) / 2;
+        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch);
+      } else {
+        ctx.drawImage(video, 0, 0, cw, ch);
+      }
 
-      const dataUrl = cap.toDataURL('image/jpeg', 0.86);
+      const dataUrl = cap.toDataURL('image/jpeg', jpegQuality);
       if (!dataUrl || dataUrl.length < 200 || !dataUrl.startsWith('data:image/jpeg;base64,')) {
         throw new Error('Captured photo frame was empty. Check that your camera is unobstructed and try again.');
       }
@@ -466,6 +563,8 @@ export function LiveDetectionPage({
     settings.gpsEnabled,
     settings.language,
     settings.voiceAlertsEnabled,
+    zoom,
+    zoomMode,
   ]);
 
   useEffect(() => {
@@ -663,7 +762,12 @@ export function LiveDetectionPage({
               autoPlay
               muted
               playsInline
-              className="block w-full h-full object-cover bg-slate-950"
+              style={
+                zoomMode === 'digital' && zoom > 1.01
+                  ? { transform: `scale(${zoom})` }
+                  : undefined
+              }
+              className="block w-full h-full object-cover origin-center bg-slate-950 transition-transform duration-150"
             />
             <canvas
               ref={overlayRef}
@@ -857,6 +961,75 @@ export function LiveDetectionPage({
                   {t.camera.refresh}
                 </button>
               </div>
+            </div>
+
+            {/* Zoom & Autofocus Controls */}
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-3 border-t border-slate-100">
+              <div className="flex-1 min-w-0 flex items-center gap-2.5">
+                <label
+                  htmlFor="camera-zoom-slider"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 whitespace-nowrap shrink-0"
+                >
+                  <ZoomIn className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Zoom</span>
+                </label>
+                <input
+                  id="camera-zoom-slider"
+                  type="range"
+                  min={zoomRange.min}
+                  max={zoomRange.max}
+                  step={zoomRange.step}
+                  value={zoom}
+                  disabled={!cameraActive}
+                  onChange={(e) => {
+                    void handleZoomChange(Number(e.target.value));
+                  }}
+                  className="flex-1 min-w-0 accent-slate-900 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                />
+                <span className="text-xs font-mono tabular-nums text-slate-800 w-10 text-right shrink-0">
+                  {zoom.toFixed(1)}x
+                </span>
+                <span className="text-[11px] font-medium text-slate-500 px-1.5 py-0.5 rounded bg-slate-100 whitespace-nowrap shrink-0">
+                  {zoomMode === 'hardware' ? 'Optical' : 'Digital'}
+                </span>
+                {zoom > zoomRange.min + 0.01 && (
+                  <button
+                    type="button"
+                    disabled={!cameraActive}
+                    onClick={() => {
+                      void handleZoomChange(zoomRange.min);
+                    }}
+                    className="text-[11px] font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 whitespace-nowrap shrink-0 disabled:opacity-40"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={!cameraActive || !autofocusSupported}
+                onClick={() => {
+                  void handleToggleAutofocus();
+                }}
+                title={
+                  autofocusSupported
+                    ? 'Toggle camera continuous autofocus'
+                    : 'Camera hardware does not expose manual focus control'
+                }
+                className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${
+                  autofocusSupported && autofocusEnabled
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Focus className="w-3.5 h-3.5" />
+                {!autofocusSupported
+                  ? 'Fixed Focus'
+                  : autofocusEnabled
+                    ? 'Autofocus: ON'
+                    : 'Autofocus: Manual'}
+              </button>
             </div>
           </div>
         </div>

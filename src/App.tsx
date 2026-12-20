@@ -22,8 +22,18 @@ import {
   X,
 } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { auth, signOutUser, testFirestoreConnection } from './lib/firebase';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import {
+  auth,
+  mapFirebaseAuthError,
+  refreshAuthUser,
+  resendVerificationEmail,
+  signOutUser,
+  testFirestoreConnection,
+} from './lib/firebase';
+import {
+  clearAllDetectionRecords,
   createNotificationRecord,
   deleteDetectionRecord,
   deleteNotificationRecord,
@@ -37,6 +47,7 @@ import {
   saveUserSettings,
   subscribeDetections,
   subscribeNotifications,
+  updateDetectionReview,
   updateUserProfile,
 } from './lib/firestoreService';
 import { AuthPage } from './pages/AuthPages';
@@ -135,6 +146,16 @@ export default function App() {
     id: number;
     type: 'start_scan' | 'stop_scan' | 'scan_again';
   } | null>(null);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
+  const [emailVerifiedOverride, setEmailVerifiedOverride] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
 
   // Boot check: Firestore connection + AI model status + ESP32-S3 status
   const refreshHardwareStatus = useCallback(async () => {
@@ -169,6 +190,7 @@ export default function App() {
   // Firebase Auth listener
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
+      setEmailVerifiedOverride(null);
       setFbUser(user);
       if (user) {
         try {
@@ -671,11 +693,47 @@ export default function App() {
           <HistoryPage
             detections={detections}
             language={settings.language}
+            reviewerName={profile?.displayName || fbUser?.email || 'Operator'}
             onDelete={async (id, evidenceUrl) => {
               if (fbUser) {
                 await deleteDetectionRecord(id, evidenceUrl);
               } else {
                 setDetections((prev) => prev.filter((d) => d.id !== id));
+              }
+            }}
+            onClearAll={async () => {
+              if (fbUser) {
+                await clearAllDetectionRecords(detections);
+              } else {
+                setDetections([]);
+              }
+            }}
+            onReview={async (id, patch) => {
+              const reviewedBy = profile?.displayName || fbUser?.email || 'Operator';
+              if (fbUser) {
+                const updated = await updateDetectionReview(id, {
+                  reviewStatus: patch.reviewStatus,
+                  reviewNote: patch.reviewNote,
+                  reviewedBy,
+                });
+                setDetections((prev) =>
+                  prev.map((d) => (d.id === id ? { ...d, ...updated } : d))
+                );
+              } else {
+                const reviewedAtIso = new Date().toISOString();
+                setDetections((prev) =>
+                  prev.map((d) =>
+                    d.id === id
+                      ? {
+                          ...d,
+                          reviewStatus: patch.reviewStatus,
+                          reviewNote: patch.reviewNote,
+                          reviewedBy,
+                          reviewedAtIso,
+                        }
+                      : d
+                  )
+                );
               }
             }}
           />
@@ -789,9 +847,65 @@ export default function App() {
   };
 
   const isPublicLayout = page === 'home' || page === 'login' || page === 'register';
+  const effectiveEmailVerified =
+    emailVerifiedOverride !== null ? emailVerifiedOverride : Boolean(fbUser?.emailVerified);
+  const showEmailVerifyBanner = Boolean(
+    fbUser &&
+      !effectiveEmailVerified &&
+      fbUser.providerData.some((p) => p.providerId === 'password')
+  );
+
+  const handleResendVerification = async () => {
+    setVerifyBusy(true);
+    setVerifyMsg(null);
+    try {
+      await resendVerificationEmail();
+      setVerifyMsg('Verification email sent. Check your inbox and spam folder.');
+    } catch (err) {
+      setVerifyMsg(mapFirebaseAuthError(err));
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const handleRefreshVerification = async () => {
+    setVerifyBusy(true);
+    setVerifyMsg(null);
+    try {
+      const updated = await refreshAuthUser();
+      if (updated) {
+        setEmailVerifiedOverride(updated.emailVerified);
+        if (updated.emailVerified) {
+          setVerifyMsg('Email verified! Full cloud saving is now active.');
+        } else {
+          setVerifyMsg('Email is not verified yet. Open the link in your email first.');
+        }
+      }
+    } catch (err) {
+      setVerifyMsg(mapFirebaseAuthError(err));
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
 
   return (
     <ErrorBoundary>
+      {gmpQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
       {isPublicLayout ? (
         <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
           {/* Clean 3-Zone Top Bar Contract */}
@@ -836,7 +950,8 @@ export default function App() {
                 </button>
               </nav>
 
-              <div className="flex items-center gap-3 shrink-0">
+              <div className="flex items-center gap-2 shrink-0">
+                <PWAInstallButton compact />
                 <button
                   type="button"
                   onClick={() => navigate(fbUser ? 'dashboard' : 'login')}
@@ -934,7 +1049,8 @@ export default function App() {
               })}
             </nav>
 
-            <div className="p-4 border-t border-slate-800 text-xs text-slate-400 shrink-0">
+            <div className="p-4 border-t border-slate-800 text-xs text-slate-400 shrink-0 space-y-2.5">
+              <PWAInstallButton />
               {fbUser ? (
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate text-slate-200 font-medium">
@@ -1012,6 +1128,38 @@ export default function App() {
             </header>
 
             <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-7 sm:py-8">
+              {showEmailVerifyBanner && (
+                <div className="mb-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-900">
+                  <div className="space-y-0.5">
+                    <p className="font-semibold">
+                      Please verify your email address ({fbUser?.email})
+                    </p>
+                    <p className="text-amber-800">
+                      Firestore security rules require a verified email before saving detections,
+                      notifications, and device settings.
+                    </p>
+                    {verifyMsg && <p className="font-medium text-amber-950 pt-0.5">{verifyMsg}</p>}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={verifyBusy}
+                      onClick={() => void handleResendVerification()}
+                      className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-amber-900 font-semibold hover:bg-amber-100 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      Resend Email
+                    </button>
+                    <button
+                      type="button"
+                      disabled={verifyBusy}
+                      onClick={() => void handleRefreshVerification()}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      I&apos;ve Verified
+                    </button>
+                  </div>
+                </div>
+              )}
               {(voiceListening || voiceStatusMsg || voiceErrorMsg) && (
                 <div
                   className={`mb-5 flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg border text-xs font-medium ${
@@ -1056,6 +1204,7 @@ export default function App() {
           </div>
         </div>
       )}
+      <OfflineIndicator />
     </ErrorBoundary>
   );
 }

@@ -62,6 +62,7 @@ service cloud.firestore {
           'sceneQuality', 'ledCommand', 'message', 'evidenceUrl',
           'plateNumber', 'plateRecognized', 'plateConfidence',
           'trackingId', 'latitude', 'longitude', 'locationStatus',
+          'reviewStatus', 'reviewNote', 'reviewedBy', 'reviewedAtIso',
           'timestampIso', 'createdAt'
         ])
         && isValidId(data.id)
@@ -92,6 +93,10 @@ service cloud.firestore {
         && (!('latitude' in data) || ((data.latitude is int || data.latitude is float) && data.latitude >= -90 && data.latitude <= 90))
         && (!('longitude' in data) || ((data.longitude is int || data.longitude is float) && data.longitude >= -180 && data.longitude <= 180))
         && (!('locationStatus' in data) || (data.locationStatus is string && data.locationStatus.size() <= 120))
+        && (!('reviewStatus' in data) || data.reviewStatus in ['pending', 'verified', 'dismissed'])
+        && (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 240))
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 120))
+        && (!('reviewedAtIso' in data) || (data.reviewedAtIso is string && data.reviewedAtIso.size() <= 40))
         && data.timestampIso is string && data.timestampIso.size() >= 1 && data.timestampIso.size() <= 40
         && data.createdAt is timestamp;
     }
@@ -202,7 +207,16 @@ service cloud.firestore {
         && incoming().id == detectionId
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time;
-      allow update: if false;
+      allow update: if isVerified() && isValidId(detectionId)
+        && isValidDetectionRecord(incoming())
+        && (isAdmin() || existing().ownerId == request.auth.uid)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().timestampIso == existing().timestampIso
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'reviewStatus', 'reviewNote', 'reviewedBy', 'reviewedAtIso'
+        ]);
       allow delete: if isVerified() && isValidId(detectionId)
         && (isAdmin() || existing().ownerId == request.auth.uid);
     }

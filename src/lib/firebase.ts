@@ -1,11 +1,38 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import defaultFirebaseConfig from '../../firebase-applet-config.json';
+
+const env = import.meta.env as Record<string, string | undefined>;
+const firebaseConfig = {
+  apiKey: env.VITE_FIREBASE_API_KEY || defaultFirebaseConfig.apiKey,
+  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || defaultFirebaseConfig.authDomain,
+  projectId: env.VITE_FIREBASE_PROJECT_ID || defaultFirebaseConfig.projectId,
+  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || defaultFirebaseConfig.storageBucket,
+  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || defaultFirebaseConfig.messagingSenderId,
+  appId: env.VITE_FIREBASE_APP_ID || defaultFirebaseConfig.appId,
+  firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID || defaultFirebaseConfig.firestoreDatabaseId,
+};
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+// Persist auth session across page reloads on laptop & Android browsers
+setPersistence(auth, browserLocalPersistence).catch(() => {
+  // Ignore persistence errors inside restricted sandboxed iframes
+});
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -74,8 +101,87 @@ export async function testFirestoreConnection(): Promise<boolean> {
   }
 }
 
+export function mapFirebaseAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const message = err instanceof Error ? err.message : String(err);
+  const key = code || message;
+
+  if (key.includes('auth/popup-closed-by-user')) {
+    return 'Sign-in popup was closed before completing authentication.';
+  }
+  if (key.includes('auth/popup-blocked')) {
+    return 'Your browser blocked the sign-in popup. Please allow popups for this site and retry.';
+  }
+  if (key.includes('auth/email-already-in-use')) {
+    return 'An account with this email already exists. Please sign in instead.';
+  }
+  if (key.includes('auth/invalid-email')) {
+    return 'Please enter a valid email address.';
+  }
+  if (key.includes('auth/weak-password')) {
+    return 'Password is too weak. Use at least 6 characters.';
+  }
+  if (
+    key.includes('auth/wrong-password') ||
+    key.includes('auth/invalid-credential') ||
+    key.includes('auth/user-not-found')
+  ) {
+    return 'Invalid email or password. Please check your credentials and try again.';
+  }
+  if (key.includes('auth/too-many-requests')) {
+    return 'Too many failed attempts. Please wait a few minutes and try again.';
+  }
+  if (key.includes('auth/network-request-failed')) {
+    return 'Network error while contacting Firebase Authentication. Check your internet connection.';
+  }
+  if (key.includes('auth/operation-not-allowed')) {
+    return 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method). Use Google Sign-In or enable Email/Password.';
+  }
+  if (key.includes('auth/unauthorized-domain')) {
+    return 'This website domain is not yet authorized in Firebase Console (Authentication → Settings → Authorized domains).';
+  }
+  return message || 'Authentication failed. Please try again.';
+}
+
 export async function signInWithGoogle() {
   return signInWithPopup(auth, googleProvider);
+}
+
+export async function loginWithEmail(email: string, password: string) {
+  return signInWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export async function registerWithEmail(displayName: string, email: string, password: string) {
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const cleanName = displayName.trim();
+  if (cleanName) {
+    await updateProfile(cred.user, { displayName: cleanName });
+  }
+  await sendEmailVerification(cred.user).catch(() => {
+    // Allow user to retry verification email from banner if throttled
+  });
+  return cred;
+}
+
+export async function resetPasswordByEmail(email: string) {
+  return sendPasswordResetEmail(auth, email.trim());
+}
+
+export async function resendVerificationEmail() {
+  if (!auth.currentUser) {
+    throw new Error('Please sign in first to send a verification email.');
+  }
+  return sendEmailVerification(auth.currentUser);
+}
+
+export async function refreshAuthUser() {
+  if (!auth.currentUser) return null;
+  await auth.currentUser.reload();
+  await auth.currentUser.getIdToken(true);
+  return auth.currentUser;
 }
 
 export async function signOutUser() {

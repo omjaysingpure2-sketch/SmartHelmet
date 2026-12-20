@@ -208,19 +208,22 @@ export function mapCameraError(err: unknown): string {
   const message = 'message' in err ? String((err as { message?: string }).message) : '';
 
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return 'NotAllowedError: Camera permission denied. Allow Camera access in your browser site settings (and Windows Settings -> Privacy & security -> Camera), then click Start Camera again.';
+    const mobileHint = isMobileDevice()
+      ? 'On Android Chrome, tap the lock/tune icon beside the address bar → Permissions → Camera → Allow (and check Android Settings → Apps → Chrome → Permissions).'
+      : 'Allow Camera access in your browser site settings (and Windows/macOS Privacy settings → Camera), then click Start Camera again.';
+    return `NotAllowedError: Camera permission denied. ${mobileHint}`;
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
     return 'NotFoundError: No camera detected on this device. Connect a webcam or use Upload Image / Upload Video.';
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return 'NotReadableError: The camera is already being used by another application (such as Zoom, Teams, or Windows Camera). Close it and try again.';
+    return 'NotReadableError: The camera is already being used by another application (such as Zoom, Teams, or the Camera app). Close it and try again.';
   }
   if (name === 'OverconstrainedError') {
     return 'OverconstrainedError: Unsupported camera settings requested for this device. Try selecting another camera or restarting with defaults.';
   }
   if (name === 'SecurityError') {
-    return 'SecurityError: Camera access requires HTTPS or localhost.';
+    return 'SecurityError: Camera access requires a secure HTTPS connection (or localhost on desktop).';
   }
   return message || 'Failed to open the camera stream.';
 }

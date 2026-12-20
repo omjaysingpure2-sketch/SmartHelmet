@@ -18,6 +18,7 @@ import { Download, FileText } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { getLocalizedVerdict, I18N } from '../lib/i18n';
+import { ViolationMap } from '../components/ViolationMap';
 import type { AppLanguage, StoredDetectionRecord } from '../types/detection';
 import type { AppPage } from './HomePage';
 
@@ -147,6 +148,8 @@ export function ReportsPage({ detections, language = 'en', onNavigate }: Props) 
       'Overall Status',
       'Violation Type',
       'Confidence (%)',
+      'Review Status',
+      'Review Note',
       'LED Command',
       'GPS Location',
       'Message',
@@ -169,6 +172,8 @@ export function ReportsPage({ detections, language = 'en', onNavigate }: Props) 
         d.overallStatus,
         d.violationType,
         d.confidence,
+        d.reviewStatus || (d.overallStatus === 'warning' ? 'pending' : 'verified'),
+        d.reviewNote || '',
         d.ledCommand,
         d.locationStatus || 'Location unavailable',
         getLocalizedVerdict(language, d.overallStatus, d.violationType, d.message),
@@ -291,7 +296,7 @@ export function ReportsPage({ detections, language = 'en', onNavigate }: Props) 
       if (violationRows.length > 0) {
         autoTable(pdf, {
           startY: nextY + 3,
-          head: [['Detection ID', 'Date / Time', 'Vehicle', 'Plate', 'Violation Type', 'Riders', 'No Helmet', 'Conf %', 'GPS Location']],
+          head: [['Detection ID', 'Date / Time', 'Vehicle', 'Plate', 'Violation Type', 'Riders', 'No Helmet', 'Conf %', 'Review', 'GPS Location']],
           body: violationRows.map((d) => [
             d.id,
             new Date(d.timestampIso).toLocaleString(),
@@ -305,6 +310,7 @@ export function ReportsPage({ detections, language = 'en', onNavigate }: Props) 
             d.riderCount,
             d.noHelmetCount,
             `${Number(d.confidence || 0).toFixed(1)}%`,
+            d.reviewStatus || 'pending',
             d.locationStatus || 'Unavailable',
           ]),
           styles: { fontSize: 7.5, cellPadding: 2 },
@@ -595,6 +601,17 @@ export function ReportsPage({ detections, language = 'en', onNavigate }: Props) 
           </div>
         </div>
       )}
+
+      {/* Interactive Google Maps View (Real GPS-tagged Detections Only) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Detection &amp; Violation Location Map
+          </h2>
+          <span className="text-xs text-slate-500">Google Maps Platform</span>
+        </div>
+        <ViolationMap detections={filteredDetections} language={language} heightClass="h-[360px]" />
+      </div>
     </div>
   );
 }

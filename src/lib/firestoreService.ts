@@ -21,6 +21,7 @@ import type {
   HardwareConfigData,
   NotificationRecord,
   NotificationType,
+  ReviewStatus,
   StoredDetectionRecord,
   UserProfileData,
   UserSettingsData,
@@ -149,6 +150,7 @@ export async function saveDetectionRecord(
     plateNumber: (result.plateNumber || 'Number Plate Not Recognized').slice(0, 40),
     plateRecognized: Boolean(result.plateRecognized),
     plateConfidence: Math.max(0, Math.min(100, Number(result.plateConfidence) || 0)),
+    reviewStatus: result.overallStatus === 'warning' ? 'pending' : 'verified',
     timestampIso: result.timestampIso.slice(0, 40),
     createdAt: serverTimestamp(),
   };
@@ -211,6 +213,39 @@ export function subscribeDetections(
       handleFirestoreError(error, OperationType.LIST, 'detections');
     }
   );
+}
+
+export async function updateDetectionReview(
+  id: string,
+  patch: {
+    reviewStatus: ReviewStatus;
+    reviewNote?: string;
+    reviewedBy: string;
+  }
+): Promise<{ reviewStatus: ReviewStatus; reviewNote: string; reviewedBy: string; reviewedAtIso: string }> {
+  const reviewedAtIso = new Date().toISOString();
+  const reviewNote = String(patch.reviewNote || '').trim().slice(0, 240);
+  const reviewedBy = String(patch.reviewedBy || 'Operator').trim().slice(0, 120);
+  try {
+    await updateDoc(doc(db, 'detections', id), {
+      reviewStatus: patch.reviewStatus,
+      reviewNote,
+      reviewedBy,
+      reviewedAtIso,
+    });
+    return {
+      reviewStatus: patch.reviewStatus,
+      reviewNote,
+      reviewedBy,
+      reviewedAtIso,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `detections/${id}`);
+  }
+}
+
+export async function clearAllDetectionRecords(records: StoredDetectionRecord[]): Promise<void> {
+  await Promise.all(records.map((r) => deleteDetectionRecord(r.id, r.evidenceUrl)));
 }
 
 export async function deleteDetectionRecord(id: string, evidenceUrl?: string): Promise<void> {

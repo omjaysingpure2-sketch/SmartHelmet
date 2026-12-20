@@ -4,6 +4,7 @@ import { DetectionResultCard } from '../components/DetectionResultCard';
 import { safeApiFetch } from '../lib/apiClient';
 import { drawDetectionsOnCanvas } from '../lib/canvasOverlay';
 import { getVoicePhrase, I18N } from '../lib/i18n';
+import { assessImageQuality, computeFileHash } from '../lib/mediaQuality';
 import { captureGpsLocationOnce, speakAlert } from '../lib/voiceAndGps';
 import type {
   DetectionAnalysisResult,
@@ -18,6 +19,9 @@ interface Props {
   onErrorNotify: (type: NotificationType, title: string, message: string) => void;
 }
 
+const UNSUPPORTED_MSG = 'Unsupported File Format! Please upload a supported image or video file.';
+const CORRUPTED_MSG = 'File Error! This file cannot be opened or processed. Please upload another file.';
+
 async function extractVideoKeyframes(
   videoUrl: string,
   maxFrames = 4
@@ -29,8 +33,15 @@ async function extractVideoKeyframes(
   video.crossOrigin = 'anonymous';
 
   await new Promise<void>((resolve, reject) => {
-    video.onloadedmetadata = () => resolve();
-    video.onerror = () => reject(new Error('Unable to decode video metadata. Try an MP4 or WebM file.'));
+    const timer = window.setTimeout(() => reject(new Error(CORRUPTED_MSG)), 8000);
+    video.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    video.onerror = () => {
+      window.clearTimeout(timer);
+      reject(new Error(CORRUPTED_MSG));
+    };
   });
 
   const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
@@ -59,13 +70,15 @@ async function extractVideoKeyframes(
       video.currentTime = t;
     });
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const q = assessImageQuality(canvas);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
     out.push({
       timestampSec: Math.round(t * 10) / 10,
       imageBase64: dataUrl,
       mimeType: 'image/jpeg',
       dataUrl,
-    });
+      ...(q.ok ? {} : { qualityIssue: q.issue }),
+    } as { timestampSec: number; imageBase64: string; mimeType: string; dataUrl: string });
   }
 
   return out;
@@ -75,6 +88,8 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
   const t = I18N[settings.language || 'en'];
   const inputRef = useRef<HTMLInputElement | null>(null);
   const frameCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const inFlightRef = useRef(false);
+  const processedKeyRef = useRef<string | null>(null);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -107,21 +122,39 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
 
   const handleFile = (file: File | undefined) => {
     if (!file) return;
+    setSummary(null);
+    setFramePreviews([]);
+    setActiveFrameIdx(0);
+    setError(null);
+    processedKeyRef.current = null;
+
     if (!file.type.startsWith('video/')) {
-      setError('Unsupported file type. Please choose an MP4, WebM, or mobile video file.');
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+      setSelectedFile(null);
+      setVideoUrl(null);
+      setError(UNSUPPORTED_MSG);
+      if (inputRef.current) inputRef.current.value = '';
+      return;
+    }
+    if (file.size === 0) {
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+      setSelectedFile(null);
+      setVideoUrl(null);
+      setError(CORRUPTED_MSG);
+      if (inputRef.current) inputRef.current.value = '';
       return;
     }
     if (file.size > 100 * 1024 * 1024) {
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+      setSelectedFile(null);
+      setVideoUrl(null);
       setError('Video exceeds the 100 MB upload limit.');
+      if (inputRef.current) inputRef.current.value = '';
       return;
     }
     if (videoUrl) URL.revokeObjectURL(videoUrl);
     setSelectedFile(file);
     setVideoUrl(URL.createObjectURL(file));
-    setSummary(null);
-    setFramePreviews([]);
-    setActiveFrameIdx(0);
-    setError(null);
   };
 
   const clearVideo = () => {
@@ -131,11 +164,22 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
     setSummary(null);
     setFramePreviews([]);
     setError(null);
+    setProgressText('');
+    processedKeyRef.current = null;
     if (inputRef.current) inputRef.current.value = '';
   };
 
   const analyzeVideo = async () => {
-    if (!videoUrl) return;
+    if (!videoUrl || !selectedFile || inFlightRef.current) return;
+    const fileHash = await computeFileHash(selectedFile).catch(
+      () => `${selectedFile.name}:${selectedFile.size}:${selectedFile.lastModified}`
+    );
+    const key = `${fileHash}:${frameCountChoice}`;
+    if (processedKeyRef.current === key && summary) {
+      return; // Prevent duplicate processing of the exact same video content
+    }
+
+    inFlightRef.current = true;
     setAnalyzing(true);
     setError(null);
     setSummary(null);
@@ -143,9 +187,15 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
     try {
       setProgressText('Extracting keyframes from video…');
       const frames = await extractVideoKeyframes(videoUrl, frameCountChoice);
+      const clearFrames = frames.filter((f) => !(f as { qualityIssue?: string }).qualityIssue);
+      if (clearFrames.length === 0) {
+        throw new Error(
+          'Unable to Identify! The video does not provide enough clear information for helmet detection. Please upload a better-quality video.'
+        );
+      }
       setFramePreviews(frames.map((f) => f.dataUrl));
 
-      setProgressText(`Analyzing ${frames.length} video frame(s) with AI model…`);
+      setProgressText(`Validating & analyzing ${frames.length} video frame(s)…`);
       const data = await safeApiFetch<VideoDetectionSummary>('/api/detect/video', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -160,6 +210,7 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
         }),
         timeoutMs: 120000,
       });
+      processedKeyRef.current = key;
       setSummary(data);
       setActiveFrameIdx(0);
 
@@ -200,10 +251,17 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to analyze uploaded video.';
+      const raw = err instanceof Error ? err.message : 'Unable to analyze uploaded video.';
+      const msg =
+        /failed to fetch|networkerror|load failed/i.test(raw)
+          ? 'AI detection backend is unavailable. Please ensure the server is running and try again.'
+          : raw;
+      setSummary(null);
+      setFramePreviews([]);
       setError(msg);
       onErrorNotify('ai_error', 'Video Detection Error', msg);
     } finally {
+      inFlightRef.current = false;
       setAnalyzing(false);
       setProgressText('');
     }
@@ -307,9 +365,39 @@ export function VideoDetectionPage({ settings, onDetectionComplete, onErrorNotif
       )}
 
       {error && (
-        <div className="flex items-start gap-2.5 p-4 rounded-xl bg-red-50 border border-red-200 text-sm text-red-800">
-          <AlertCircle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
-          <span>{error}</span>
+        <div
+          role="alert"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-red-50 border border-red-200 text-sm text-red-800"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                clearVideo();
+                inputRef.current?.click();
+              }}
+              className="px-3 py-1.5 text-xs font-semibold bg-white border border-red-300 text-red-800 rounded-lg hover:bg-red-100 whitespace-nowrap"
+            >
+              Upload Another File
+            </button>
+            {selectedFile && videoUrl && (
+              <button
+                type="button"
+                disabled={analyzing}
+                onClick={() => {
+                  processedKeyRef.current = null;
+                  void analyzeVideo();
+                }}
+                className="px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                Try Again
+              </button>
+            )}
+          </div>
         </div>
       )}
 

@@ -178,7 +178,17 @@
     "registerTitle": "Create your operator account",
     "signInGoogle": "Sign in with Google",
     "registerGoogle": "Continue with Google to Register",
-    "forgot": "Forgot password?"
+    "forgot": "Forgot password?",
+    "fullName": "Full Name",
+    "email": "Email Address",
+    "password": "Password",
+    "confirmPassword": "Confirm Password",
+    "signInEmail": "Sign in with Email",
+    "registerEmail": "Create Account",
+    "orDivider": "or",
+    "sendReset": "Send Reset Link",
+    "resetSent": "Password reset email sent. Check your inbox and spam folder.",
+    "verifySent": "Account created! A verification email has been sent to your inbox."
   },
   "contact": {
     "title": "Contact & Feedback",

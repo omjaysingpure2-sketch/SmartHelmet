@@ -6,7 +6,9 @@ import type {
   DetectedVehicle,
   DetectionAnalysisResult,
   DetectionSource,
+  HeadwearType,
   HelmetStatus,
+  ImageQualityStatus,
   LedCommand,
   NormalizedBBox,
   OverallStatus,
@@ -63,6 +65,8 @@ type RawActivity =
 
 interface RawModelResponse {
   scene_quality?: SceneQuality;
+  image_quality?: ImageQualityStatus;
+  quality_note?: string;
   pedestrians?: Array<{
     id?: string;
     activity?: RawActivity;
@@ -88,6 +92,7 @@ interface RawModelResponse {
     activity?: RawActivity;
     riding_pose_verified?: boolean;
     rider_confidence?: number;
+    headwear_type?: HeadwearType;
     helmet_status?: HelmetStatus;
     confidence?: number;
     bbox?: number[];
@@ -95,6 +100,286 @@ interface RawModelResponse {
     reasoning?: string;
   }>;
   summary_message?: string;
+}
+
+export const VALIDATION_MESSAGES = {
+  unrelatedImage:
+    'Invalid Image! Please upload an image related to helmet detection, such as a motorcycle or scooter rider wearing or not wearing a helmet.',
+  unrelatedVideo:
+    'Invalid Video! This video does not contain relevant helmet-detection content. Please upload a video showing a motorcycle or scooter rider.',
+  unclearImage:
+    'Unable to Identify! The uploaded image is unclear. Please upload a clear image showing a rider and helmet.',
+  unclearVideo:
+    'Unable to Identify! The video does not provide enough clear information for helmet detection. Please upload a better-quality video.',
+  unsupportedFormat:
+    'Unsupported File Format! Please upload a supported image or video file.',
+  corruptedFile:
+    'File Error! This file cannot be opened or processed. Please upload another file.',
+} as const;
+
+export type UploadValidationStatus = 'relevant' | 'unrelated' | 'unclear';
+
+export interface UploadValidationResult {
+  valid: boolean;
+  status: UploadValidationStatus;
+  confidence: number;
+  detectedCategory: string;
+  reason: string;
+  message: string;
+  model: string;
+}
+
+/**
+ * Verifies real JPEG, PNG, or WebP magic bytes so renamed/corrupted files are rejected before AI inference.
+ */
+export function hasValidImageSignature(imageBase64: string): boolean {
+  try {
+    const clean = imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+    if (clean.length < 160) return false;
+    const buf = Buffer.from(clean, 'base64');
+    if (buf.length < 120) return false;
+    // JPEG: FF D8 FF
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return true;
+    }
+    // WebP: RIFF....WEBP
+    if (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const VALIDATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    relevance: {
+      type: 'string',
+      enum: ['relevant', 'unrelated', 'unclear'],
+    },
+    confidence: {
+      type: 'number',
+      description: 'Confidence from 0 to 100 in this relevance classification.',
+    },
+    has_motorcycle_or_scooter: { type: 'boolean' },
+    has_rider_or_passenger: { type: 'boolean' },
+    has_helmet_subject: { type: 'boolean' },
+    detected_category: {
+      type: 'string',
+      enum: [
+        'motorcycle_rider',
+        'scooter_rider',
+        'helmet_subject',
+        'selfie',
+        'portrait',
+        'food',
+        'animal',
+        'nature',
+        'document_screenshot',
+        'car_only',
+        'walking_only',
+        'dance_or_entertainment',
+        'gaming',
+        'hardware_or_objects',
+        'blank_or_blurry',
+        'other_unrelated',
+      ],
+    },
+    reason: { type: 'string' },
+  },
+  required: [
+    'relevance',
+    'confidence',
+    'has_motorcycle_or_scooter',
+    'has_rider_or_passenger',
+    'has_helmet_subject',
+    'detected_category',
+    'reason',
+  ],
+};
+
+const UNRELATED_CATEGORIES = new Set([
+  'selfie',
+  'portrait',
+  'food',
+  'animal',
+  'nature',
+  'document_screenshot',
+  'car_only',
+  'walking_only',
+  'dance_or_entertainment',
+  'gaming',
+  'hardware_or_objects',
+  'other_unrelated',
+]);
+
+/**
+ * Validates actual uploaded image or video keyframes using the server-side AI vision model
+ * BEFORE helmet detection runs, so irrelevant or unclear uploads never produce fake detections.
+ */
+export async function validateUploadedMediaWithAI(params: {
+  mediaType: 'image' | 'video';
+  frames: Array<{ imageBase64: string; mimeType: string }>;
+}): Promise<UploadValidationResult> {
+  const ai = getAiClient();
+  const sampleFrames = params.frames.slice(0, 4);
+  if (sampleFrames.length === 0) {
+    return {
+      valid: false,
+      status: 'unclear',
+      confidence: 0,
+      detectedCategory: 'blank_or_blurry',
+      reason: 'No readable frames were supplied.',
+      message:
+        params.mediaType === 'video'
+          ? VALIDATION_MESSAGES.unclearVideo
+          : VALIDATION_MESSAGES.unclearImage,
+      model: DETECTION_MODEL,
+    };
+  }
+
+  const systemInstruction = `You are a strict input-relevance gatekeeper for HelmGuard AI (a motorcycle & scooter Smart Helmet Detection System).
+Examine the actual visual content of the uploaded ${params.mediaType === 'video' ? 'video keyframes' : 'image'} and decide whether it is relevant to motorcycle/scooter helmet detection.
+
+CLASSIFY AS "relevant" ONLY WHEN at least one is clearly visible:
+- A motorcycle or scooter with a rider or passenger (wearing or not wearing a helmet).
+- A clear road-safety/traffic scene with a motorcycle/scooter rider or helmet compliance subject.
+- A clearly visible person wearing or holding a protective motorcycle helmet in a helmet-check context.
+
+CLASSIFY AS "unrelated" WHEN the content does NOT belong to helmet detection, including:
+- Selfies, portraits, headshots, or indoor desk/webcam photos without a motorcycle/scooter or helmet.
+- Animals, pets, birds, flowers, landscapes, or nature scenes.
+- Food, drinks, documents, receipts, screenshots, memes, electronics, circuit boards, or random objects.
+- Cars, buses, or trucks ONLY (with NO motorcycle/scooter rider or helmet).
+- Walking, running, standing, sitting, dancing, sports, gaming, movie/TV clips, or pedestrians ONLY (with NO motorcycle/scooter rider).
+
+CLASSIFY AS "unclear" WHEN:
+- The image or video frames are blank, solid-color, pitch-dark, severely blurred, overly zoomed/cropped, or too ambiguous to determine whether a motorcycle/scooter rider or helmet is present.
+
+Be conservative and honest: never mark unrelated content as "relevant". Return strictly JSON matching the schema.`;
+
+  const inputBlocks: Array<
+    { type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }
+  > = sampleFrames.map((f) => ({
+    type: 'image' as const,
+    mime_type: f.mimeType || 'image/jpeg',
+    data: f.imageBase64.replace(/^data:[^;]+;base64,/, '').trim(),
+  }));
+  inputBlocks.push({
+    type: 'text' as const,
+    text:
+      params.mediaType === 'video'
+        ? `Validate these ${sampleFrames.length} keyframes extracted from an uploaded video. Is this video relevant to motorcycle/scooter helmet detection?`
+        : 'Validate this uploaded image. Is it relevant to motorcycle/scooter helmet detection?',
+  });
+
+  let rawJsonText = '';
+  let usedModel: string = DETECTION_MODEL;
+  let lastError: unknown = null;
+
+  for (const candidateModel of FALLBACK_DETECTION_MODELS) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: candidateModel,
+        system_instruction: systemInstruction,
+        input: inputBlocks,
+        generation_config: {
+          thinking_level: 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: VALIDATION_SCHEMA,
+        },
+        store: false,
+      });
+      rawJsonText = interaction.output_text?.trim() || '';
+      usedModel = candidateModel;
+      if (rawJsonText) break;
+    } catch (err) {
+      lastError = err;
+      if (!isRateLimitError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  if (!rawJsonText) {
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('AI upload validation returned an empty response. Please try again.');
+  }
+
+  const parsed = JSON.parse(rawJsonText) as {
+    relevance?: string;
+    confidence?: number;
+    has_motorcycle_or_scooter?: boolean;
+    has_rider_or_passenger?: boolean;
+    has_helmet_subject?: boolean;
+    detected_category?: string;
+    reason?: string;
+  };
+
+  const confidence = clampConfidence(parsed.confidence);
+  const category = String(parsed.detected_category || 'other_unrelated');
+  const reason = String(parsed.reason || '').slice(0, 260);
+  const hasRelevantSubject = Boolean(
+    parsed.has_motorcycle_or_scooter ||
+      parsed.has_rider_or_passenger ||
+      parsed.has_helmet_subject
+  );
+
+  let status: UploadValidationStatus = 'unclear';
+  if (parsed.relevance === 'unrelated' || (UNRELATED_CATEGORIES.has(category) && !hasRelevantSubject)) {
+    status = 'unrelated';
+  } else if (parsed.relevance === 'relevant' && hasRelevantSubject && confidence >= 50) {
+    status = 'relevant';
+  } else if (parsed.relevance === 'relevant' && !hasRelevantSubject) {
+    status = 'unrelated';
+  } else if (category === 'blank_or_blurry') {
+    status = 'unclear';
+  } else if (confidence < 50) {
+    status = 'unclear';
+  } else {
+    status = 'unrelated';
+  }
+
+  const message =
+    status === 'relevant'
+      ? 'Valid helmet-detection content confirmed.'
+      : status === 'unrelated'
+        ? params.mediaType === 'video'
+          ? VALIDATION_MESSAGES.unrelatedVideo
+          : VALIDATION_MESSAGES.unrelatedImage
+        : params.mediaType === 'video'
+          ? VALIDATION_MESSAGES.unclearVideo
+          : VALIDATION_MESSAGES.unclearImage;
+
+  return {
+    valid: status === 'relevant',
+    status,
+    confidence,
+    detectedCategory: category,
+    reason,
+    message,
+    model: usedModel,
+  };
 }
 
 function clampBBox(raw: unknown): NormalizedBBox {
@@ -191,6 +476,15 @@ const DETECTION_SCHEMA = {
       type: 'string',
       enum: ['clear', 'low_light', 'occluded', 'no_rider'],
     },
+    image_quality: {
+      type: 'string',
+      enum: ['sharp', 'slightly_blurry', 'severely_blurry', 'too_dark', 'overexposed', 'low_resolution'],
+      description: 'Visual sharpness, lighting, and clarity of the image for helmet verification.',
+    },
+    quality_note: {
+      type: 'string',
+      description: 'Short reason if the image is blurry, dark, overexposed, or low-resolution; empty string if sharp.',
+    },
     pedestrians: {
       type: 'array',
       description:
@@ -271,6 +565,11 @@ const DETECTION_SCHEMA = {
             type: 'number',
             description: 'Confidence (0-100) that this person is actually riding that vehicle.',
           },
+          headwear_type: {
+            type: 'string',
+            enum: ['protective_helmet', 'cap_or_hat', 'beanie_or_hood', 'scarf_or_turban', 'bare_head', 'occluded_or_unclear'],
+            description: 'Exact headwear classification. Baseball caps, sun hats, beanies, hoods, and scarves are NOT protective_helmet.',
+          },
           helmet_status: { type: 'string', enum: ['helmet', 'no_helmet', 'uncertain'] },
           confidence: { type: 'number', description: 'Confidence (0-100) for helmet classification.' },
           bbox: { type: 'array', items: { type: 'integer' } },
@@ -284,6 +583,7 @@ const DETECTION_SCHEMA = {
           'activity',
           'riding_pose_verified',
           'rider_confidence',
+          'headwear_type',
           'helmet_status',
           'confidence',
           'bbox',
@@ -294,7 +594,7 @@ const DETECTION_SCHEMA = {
     },
     summary_message: { type: 'string' },
   },
-  required: ['scene_quality', 'pedestrians', 'vehicles', 'riders', 'summary_message'],
+  required: ['scene_quality', 'image_quality', 'quality_note', 'pedestrians', 'vehicles', 'riders', 'summary_message'],
 } as const;
 
 const SYSTEM_INSTRUCTION = `You are a strict Human Activity Recognition, Rider Verification, Helmet Compliance, Triple-Riding, and ANPR vision analyzer.
@@ -318,8 +618,17 @@ STAGE 2 — STRICT RIDER VERIFICATION (NO FALSE VIOLATIONS!):
 - Label the operator controlling the handlebars as role: "rider" and any pillion seated behind them as role: "passenger".
 - If no motorcycle or scooter exists in the frame, riders[] MUST be an empty array [].
 
-STAGE 3 — HELMET, TRIPLE-RIDING & ANPR (ONLY FOR VERIFIED VEHICLES & RIDERS):
-- Helmet status for verified riders/passengers ONLY: "helmet" (protective motorcycle crash helmet), "no_helmet" (bare head/hair/cap/beanie), or "uncertain" (blurry/dark/occluded).
+STAGE 3 — IMAGE QUALITY, HELMET vs CAP/HAT DISTINCTION, TRIPLE-RIDING & ANPR (ONLY FOR VERIFIED VEHICLES & RIDERS):
+- Assess image_quality honestly: "sharp", "slightly_blurry", "severely_blurry", "too_dark", "overexposed", or "low_resolution".
+- Analyze EACH verified rider and passenger SEPARATELY — even when multiple motorcycles/scooters or riders appear in the same frame!
+- STRICT HEADWEAR DISTINCTION (never confuse headwear with protective helmets!):
+  * "protective_helmet" -> rigid shell motorcycle/scooter crash helmet (full-face, open-face, modular, or half-shell certified crash helmet). ONLY this qualifies as helmet_status: "helmet".
+  * "cap_or_hat" -> baseball cap, snapback, sun hat, hard-brimmed hat, visor, cowboy hat, etc. -> helmet_status: "no_helmet" (when clearly visible).
+  * "beanie_or_hood" -> wool beanie, skull cap, hoodie hood -> helmet_status: "no_helmet" (when clearly visible).
+  * "scarf_or_turban" -> cloth scarf, dupatta, bandana, or turban (unless a rigid crash helmet is clearly worn over it) -> helmet_status: "no_helmet" or "uncertain" if ambiguous.
+  * "bare_head" -> exposed hair/head with no protective helmet -> helmet_status: "no_helmet".
+  * "occluded_or_unclear" -> dark, blurry, back-lit, cut off, or ambiguous -> helmet_status: "uncertain".
+- If image_quality is "severely_blurry", "too_dark", "overexposed", or "low_resolution", set helmet_status: "uncertain" rather than guessing a violation.
 - Triple-riding: count ONLY verified riders/passengers seated on the same motorcycle/scooter. Never count pedestrians as passengers.
 - ANPR: extract exact characters on visible license plates (Indian formats such as MH12DE1433, DL3CAF5031, KA01AB1234, etc., or standard plates). If blurry, distant, angled, or absent, set plate_recognized: false and plate_number: "". NEVER invent or guess plate numbers.
 - If the image is empty (no person and no vehicle), return pedestrians: [], vehicles: [], riders: [] and scene_quality: "no_rider".
@@ -341,9 +650,9 @@ export async function analyzeImageWithAI(params: {
   const cleanBase64 = params.imageBase64.replace(/^data:[^;]+;base64,/, '');
 
   const promptText =
-    'Step 1: Identify every person\'s actual human activity (sitting, standing, walking, running, near_vehicle, bicycle, riding_motorcycle, riding_scooter, or unknown_activity). On a single still photo, do NOT invent walking/running if movement is not clearly visible—use standing or unknown_activity instead. ' +
-    'Step 2: Detect actual motorcycles/scooters and ONLY list a person in riders[] (role: "rider" or "passenger") if they are physically seated ON that detected vehicle with a riding pose. If this is an indoor/laptop webcam scene with a person sitting or standing and NO motorcycle/scooter, put them in pedestrians[] and return riders: []. ' +
-    'Step 3: For verified riders/passengers only, classify helmet status; for verified motorcycles/scooters, perform ANPR on sharply readable plates only without guessing.';
+    'Step 1: Rate image sharpness/lighting (image_quality) and identify every person\'s real activity (sitting, standing, walking, running, near_vehicle, bicycle, riding_motorcycle, riding_scooter, or unknown_activity). On a single still photo, do NOT invent walking/running if movement is not clearly visible. ' +
+    'Step 2: Detect ALL motorcycles/scooters and ONLY list a person in riders[] (role: "rider" or "passenger") if they are physically seated ON that detected vehicle with a riding pose. Analyze multiple vehicles and every rider/passenger separately. If indoors/laptop webcam with NO motorcycle/scooter, put them in pedestrians[] and return riders: []. ' +
+    'Step 3: For each verified rider/passenger, classify headwear_type (never count baseball caps, hats, beanies, hoods, or scarves as protective_helmet!) and helmet_status; downgrade to "uncertain" if blurry, dark, or unclear. Perform ANPR only on sharply readable plates without guessing.';
 
   let rawText = '';
   let usedModel: string = DETECTION_MODEL;
@@ -358,6 +667,9 @@ export async function analyzeImageWithAI(params: {
           { type: 'image', mime_type: cleanMime, data: cleanBase64 },
           { type: 'text', text: promptText },
         ],
+        generation_config: {
+          thinking_level: 'low',
+        },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -499,11 +811,56 @@ function buildDeterministicResult(args: {
       return;
     }
 
+    const validHeadwear: HeadwearType[] = [
+      'protective_helmet',
+      'cap_or_hat',
+      'beanie_or_hood',
+      'scarf_or_turban',
+      'bare_head',
+      'occluded_or_unclear',
+    ];
+    const headwearType: HeadwearType = validHeadwear.includes(r.headwear_type as HeadwearType)
+      ? (r.headwear_type as HeadwearType)
+      : r.helmet_status === 'helmet'
+        ? 'protective_helmet'
+        : r.helmet_status === 'no_helmet'
+          ? 'bare_head'
+          : 'occluded_or_unclear';
+
+    const imageQuality: ImageQualityStatus =
+      parsed.image_quality === 'sharp' ||
+      parsed.image_quality === 'slightly_blurry' ||
+      parsed.image_quality === 'severely_blurry' ||
+      parsed.image_quality === 'too_dark' ||
+      parsed.image_quality === 'overexposed' ||
+      parsed.image_quality === 'low_resolution'
+        ? parsed.image_quality
+        : 'sharp';
+    const severelyUnclear =
+      imageQuality === 'severely_blurry' ||
+      imageQuality === 'too_dark' ||
+      imageQuality === 'overexposed' ||
+      imageQuality === 'low_resolution';
+
     const helmetConf = clampConfidence(r.confidence);
-    const rawHelmetStatus: HelmetStatus =
+    let rawHelmetStatus: HelmetStatus =
       r.helmet_status === 'helmet' || r.helmet_status === 'no_helmet' ? r.helmet_status : 'uncertain';
-    // Helmet status gated by confidence threshold
-    const helmetStatus: HelmetStatus = helmetConf < threshold ? 'uncertain' : rawHelmetStatus;
+
+    // Deterministic headwear guard: caps, hats, beanies, hoods, and scarves NEVER count as safe helmets
+    if (
+      rawHelmetStatus === 'helmet' &&
+      (headwearType === 'cap_or_hat' || headwearType === 'beanie_or_hood' || headwearType === 'bare_head')
+    ) {
+      rawHelmetStatus = 'no_helmet';
+    } else if (rawHelmetStatus === 'helmet' && headwearType === 'scarf_or_turban') {
+      rawHelmetStatus = 'uncertain';
+    } else if (headwearType === 'occluded_or_unclear') {
+      rawHelmetStatus = 'uncertain';
+    }
+
+    // Confidence + severe quality gating prevents false violations on dark/blurry/low-res frames
+    const helmetStatus: HelmetStatus =
+      severelyUnclear || helmetConf < threshold ? 'uncertain' : rawHelmetStatus;
     const helmetCandidate = r.helmet_bbox ? clampBBox(r.helmet_bbox) : null;
     const helmetBbox = helmetCandidate && hasValidBox(helmetCandidate) ? helmetCandidate : null;
 
@@ -519,9 +876,17 @@ function buildDeterministicResult(args: {
 
     let warning: string | null = null;
     if (helmetStatus === 'no_helmet') {
-      warning = `No Helmet Detected – Traffic Safety Violation (${id}).`;
+      if (headwearType === 'cap_or_hat') {
+        warning = `Cap/Hat Detected (Not a Helmet) – Traffic Safety Violation (${id}).`;
+      } else if (headwearType === 'beanie_or_hood') {
+        warning = `Beanie/Hood Detected (Not a Helmet) – Traffic Safety Violation (${id}).`;
+      } else {
+        warning = `No Helmet Detected – Traffic Safety Violation (${id}).`;
+      }
     } else if (helmetStatus === 'uncertain') {
-      warning = `Unable to Confirm Detection. Please Capture Another Photo (${id}, ${helmetConf.toFixed(0)}%).`;
+      warning = severelyUnclear
+        ? `Unclear Image (${imageQuality.replace('_', ' ')}) – Cannot Confirm Helmet (${id}).`
+        : `Unable to Confirm Detection. Please Capture Another Photo (${id}, ${helmetConf.toFixed(0)}%).`;
     }
 
     verifiedRiders.push({
@@ -531,6 +896,7 @@ function buildDeterministicResult(args: {
       activity: act,
       helmetStatus,
       rawHelmetStatus,
+      headwearType,
       confidence: helmetConf,
       bbox: candidateBox,
       helmetBbox,
@@ -802,6 +1168,20 @@ function buildDeterministicResult(args: {
           ? Math.round((vehicles.reduce((acc, v) => acc + v.confidence, 0) / vehicles.length) * 10) / 10
           : 0;
 
+  const resolvedImageQuality: ImageQualityStatus =
+    parsed.image_quality === 'sharp' ||
+    parsed.image_quality === 'slightly_blurry' ||
+    parsed.image_quality === 'severely_blurry' ||
+    parsed.image_quality === 'too_dark' ||
+    parsed.image_quality === 'overexposed' ||
+    parsed.image_quality === 'low_resolution'
+      ? parsed.image_quality
+      : 'sharp';
+  const qualityWarning =
+    resolvedImageQuality !== 'sharp'
+      ? String(parsed.quality_note || `Image quality: ${resolvedImageQuality.replace('_', ' ')}.`).slice(0, 200)
+      : null;
+
   return {
     detectionId,
     timestampIso,
@@ -832,6 +1212,8 @@ function buildDeterministicResult(args: {
     riderStatusSummary,
     confidence: averageConfidence,
     sceneQuality,
+    imageQuality: resolvedImageQuality,
+    qualityWarning,
     ledCommand,
     message,
     summaryMessage: String(parsed.summary_message || message).slice(0, 320),

@@ -4,6 +4,8 @@ import {
   BookOpen,
   CheckCircle2,
   Copy,
+  ExternalLink,
+  Globe,
   Loader2,
   MapPin,
   MessageSquare,
@@ -34,12 +36,21 @@ interface Props {
 }
 
 type SafetyTab = 'chat' | 'recommendations' | 'learning' | 'emergency';
+type ChatMode = 'standard' | 'search' | 'maps';
+
+interface GroundingSource {
+  title: string;
+  url: string;
+  sourceType: 'web' | 'map';
+}
 
 interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   language: AppLanguage;
+  sources?: GroundingSource[];
+  groundingNotice?: string;
 }
 
 const LABELS: Record<
@@ -225,6 +236,7 @@ export function SafetyAssistantPage({
     },
   ]);
   const [input, setInput] = useState('');
+  const [chatMode, setChatMode] = useState<ChatMode>('standard');
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [confirmDial, setConfirmDial] = useState(false);
@@ -266,7 +278,19 @@ export function SafetyAssistantPage({
         .slice(-6)
         .map((m) => ({ role: m.role, content: m.content }));
 
-      const payload = await safeApiFetch<{ reply?: string }>('/api/safety/chat', {
+      let locationPayload: { latitude: number; longitude: number } | undefined;
+      if (chatMode === 'maps') {
+        const gps = await captureGpsLocationOnce(true).catch(() => null);
+        if (gps?.available && gps.latitude !== null && gps.longitude !== null) {
+          locationPayload = { latitude: gps.latitude, longitude: gps.longitude };
+        }
+      }
+
+      const payload = await safeApiFetch<{
+        reply?: string;
+        sources?: GroundingSource[];
+        groundingNotice?: string;
+      }>('/api/safety/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -274,6 +298,8 @@ export function SafetyAssistantPage({
           language,
           history: historyPayload,
           statsSummary: detections.length > 0 ? stats : null,
+          mode: chatMode,
+          ...(locationPayload ? { location: locationPayload } : {}),
         }),
       });
 
@@ -285,6 +311,8 @@ export function SafetyAssistantPage({
           role: 'assistant',
           content: replyText,
           language,
+          sources: Array.isArray(payload.sources) ? payload.sources : [],
+          groundingNotice: payload.groundingNotice,
         },
       ]);
     } catch (err) {
@@ -381,6 +409,31 @@ export function SafetyAssistantPage({
                   >
                     {m.content}
                   </div>
+                  {m.role === 'assistant' && m.groundingNotice && (
+                    <p className="mt-1 text-[11px] text-amber-700 max-w-[85%]">
+                      {m.groundingNotice}
+                    </p>
+                  )}
+                  {m.role === 'assistant' && m.sources && m.sources.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5 max-w-[85%]">
+                      {m.sources.map((src) => (
+                        <a
+                          key={src.url}
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-white text-[11px] text-sky-700 hover:bg-slate-50 hover:underline max-w-[260px] truncate"
+                        >
+                          {src.sourceType === 'map' ? (
+                            <MapPin className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          )}
+                          <span className="truncate">{src.title}</span>
+                        </a>
+                      ))}
+                    </div>
+                  )}
                   {m.role === 'assistant' && (
                     <button
                       type="button"
@@ -417,30 +470,70 @@ export function SafetyAssistantPage({
               </div>
             )}
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void sendQuestion(input);
-              }}
-              className="border-t border-slate-200 p-4 bg-slate-50 flex items-center gap-2"
-            >
-              <input
-                type="text"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                placeholder={ui.placeholder}
-                disabled={sending}
-                className="flex-1 min-w-0 px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-              />
-              <button
-                type="submit"
-                disabled={sending || !input.trim()}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+            <div className="border-t border-slate-200 bg-slate-50 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setChatMode('standard')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border font-medium transition-colors ${
+                    chatMode === 'standard'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3" />
+                  Standard
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChatMode('search')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border font-medium transition-colors ${
+                    chatMode === 'search'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  <Globe className="w-3 h-3" />
+                  Latest Rules (Web Search)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChatMode('maps')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border font-medium transition-colors ${
+                    chatMode === 'maps'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  <MapPin className="w-3 h-3" />
+                  Nearby Help (Maps)
+                </button>
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void sendQuestion(input);
+                }}
+                className="flex items-center gap-2"
               >
-                <Send className="w-4 h-4" />
-                {ui.send}
-              </button>
-            </form>
+                <input
+                  type="text"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  placeholder={ui.placeholder}
+                  disabled={sending}
+                  className="flex-1 min-w-0 px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !input.trim()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Send className="w-4 h-4" />
+                  {ui.send}
+                </button>
+              </form>
+            </div>
           </div>
 
           <div className="lg:col-span-4 space-y-4">

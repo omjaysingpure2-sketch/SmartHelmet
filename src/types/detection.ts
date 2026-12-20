@@ -6,6 +6,21 @@ export type OverallStatus = 'safe' | 'warning' | 'uncertain' | 'no_rider' | 'ped
 export type ViolationType = 'none' | 'no_helmet' | 'triple_riding' | 'multiple' | 'uncertain';
 export type SceneQuality = 'clear' | 'low_light' | 'occluded' | 'no_rider';
 export type LedCommand = 'SAFE' | 'WARNING' | 'UNCERTAIN';
+export type ReviewStatus = 'pending' | 'verified' | 'dismissed';
+export type HeadwearType =
+  | 'protective_helmet'
+  | 'cap_or_hat'
+  | 'beanie_or_hood'
+  | 'scarf_or_turban'
+  | 'bare_head'
+  | 'occluded_or_unclear';
+export type ImageQualityStatus =
+  | 'sharp'
+  | 'slightly_blurry'
+  | 'severely_blurry'
+  | 'too_dark'
+  | 'overexposed'
+  | 'low_resolution';
 
 export type PedestrianActivity =
   | 'walking'
@@ -48,6 +63,7 @@ export interface DetectedRider {
   activity?: 'riding_motorcycle' | 'riding_scooter' | 'unknown_activity';
   helmetStatus: HelmetStatus;
   rawHelmetStatus: HelmetStatus;
+  headwearType?: HeadwearType;
   confidence: number;
   bbox: NormalizedBBox;
   helmetBbox?: NormalizedBBox | null;
@@ -102,6 +118,8 @@ export interface DetectionAnalysisResult {
   riderStatusSummary?: string;
   confidence: number;
   sceneQuality: SceneQuality;
+  imageQuality?: ImageQualityStatus;
+  qualityWarning?: string | null;
   ledCommand: LedCommand;
   message: string;
   summaryMessage: string;
@@ -170,6 +188,10 @@ export interface StoredDetectionRecord {
   latitude?: number;
   longitude?: number;
   locationStatus?: string;
+  reviewStatus?: ReviewStatus;
+  reviewNote?: string;
+  reviewedBy?: string;
+  reviewedAtIso?: string;
   timestampIso: string;
   createdAt?: unknown;
 }

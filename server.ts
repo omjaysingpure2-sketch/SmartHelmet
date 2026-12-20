@@ -4,7 +4,14 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
-import { analyzeImageWithAI, DETECTION_MODEL, isModelConfigured } from './server/aiDetector.ts';
+import {
+  analyzeImageWithAI,
+  DETECTION_MODEL,
+  hasValidImageSignature,
+  isModelConfigured,
+  validateUploadedMediaWithAI,
+  VALIDATION_MESSAGES,
+} from './server/aiDetector.ts';
 import { askRoadSafetyAssistant } from './server/safetyAssistant.ts';
 import { parseMultipartForm } from './server/multipart.ts';
 import type {
@@ -99,8 +106,27 @@ function pushServerNotification(
 function isSafeLocalOrPublicHost(ipOrHost: string): boolean {
   const trimmed = ipOrHost.trim();
   if (!trimmed) return false;
-  // Allow IPv4, hostname, or http(s) origin without credentials/paths
-  return /^(https?:\/\/)?[a-zA-Z0-9.\-]+(:\d{1,5})?$/.test(trimmed);
+  if (!/^(https?:\/\/)?[a-zA-Z0-9.\-]+(:\d{1,5})?$/.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed.startsWith('http') ? trimmed : `http://${trimmed}`);
+    const host = parsed.hostname.toLowerCase();
+    // Reject loopback, unspecified, and cloud link-local metadata endpoints
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host.startsWith('127.') ||
+      host.startsWith('169.254.') ||
+      host.endsWith('.internal')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function dispatchToHardware(command: LedCommand, message: string, overrideIp?: string, overrideMode?: 'http_poll' | 'http_push') {
@@ -327,7 +353,10 @@ async function startServer() {
           return res.status(400).json({ error: 'No image file received in multipart upload.' });
         }
         if (!validateMime(file.mimeType)) {
-          return res.status(400).json({ error: `Unsupported image type: ${file.mimeType}. Upload JPG, PNG, or WEBP.` });
+          return res.status(400).json({
+            error: VALIDATION_MESSAGES.unsupportedFormat,
+            validationStatus: 'unsupported_format',
+          });
         }
         imageBase64 = file.buffer.toString('base64');
         mimeType = file.mimeType;
@@ -340,21 +369,46 @@ async function startServer() {
       } else {
         const body = req.body || {};
         if (!body.imageBase64 || typeof body.imageBase64 !== 'string') {
-          return res.status(400).json({ error: 'Missing uploaded image data.' });
+          return res.status(400).json({
+            error: VALIDATION_MESSAGES.corruptedFile,
+            validationStatus: 'corrupted',
+          });
         }
         imageBase64 = body.imageBase64;
         mimeType = String(body.mimeType || 'image/jpeg');
         if (!validateMime(mimeType)) {
-          return res.status(400).json({ error: 'Unsupported image format. Upload JPG, PNG, or WEBP.' });
+          return res.status(400).json({
+            error: VALIDATION_MESSAGES.unsupportedFormat,
+            validationStatus: 'unsupported_format',
+          });
         }
         confidenceThreshold = Number(body.confidenceThreshold) || 60;
         captureEvidence = body.captureEvidence !== false;
       }
 
-      if (!isValidImageBase64(imageBase64)) {
-        return res.status(400).json({ error: 'Uploaded image is empty or corrupted. Please choose a valid JPG, PNG, or WEBP image.' });
+      if (!isValidImageBase64(imageBase64) || !hasValidImageSignature(imageBase64)) {
+        return res.status(400).json({
+          error: VALIDATION_MESSAGES.corruptedFile,
+          validationStatus: 'corrupted',
+        });
       }
 
+      // Step 1: Validate actual uploaded image content BEFORE running helmet detection
+      const validation = await validateUploadedMediaWithAI({
+        mediaType: 'image',
+        frames: [{ imageBase64, mimeType }],
+      });
+      if (!validation.valid) {
+        return res.status(422).json({
+          error: validation.message,
+          validationStatus: validation.status,
+          detectedCategory: validation.detectedCategory,
+          reason: validation.reason,
+          validationConfidence: validation.confidence,
+        });
+      }
+
+      // Step 2: Only valid helmet-detection images proceed to full helmet/rider/ANPR analysis
       const result = await analyzeImageWithAI({
         imageBase64,
         mimeType,
@@ -382,31 +436,70 @@ async function startServer() {
     try {
       const { frames, confidenceThreshold = 60, captureEvidence = true } = req.body || {};
       if (!Array.isArray(frames) || frames.length === 0) {
-        return res.status(400).json({ error: 'No video frames supplied for analysis.' });
+        return res.status(400).json({
+          error: VALIDATION_MESSAGES.corruptedFile,
+          validationStatus: 'corrupted',
+        });
       }
       const capped = frames.slice(0, 6);
-      const frameResults: VideoFrameAnalysis[] = [];
+      const validFrames: Array<{ timestampSec: number; imageBase64: string; mimeType: string }> = [];
 
       for (let i = 0; i < capped.length; i++) {
         const f = capped[i];
         if (!f?.imageBase64 || typeof f.imageBase64 !== 'string') continue;
         const mimeType = typeof f.mimeType === 'string' && validateMime(f.mimeType) ? f.mimeType : 'image/jpeg';
-        const timestampSec = Math.max(0, Number(f.timestampSec) || 0);
-        const result = await analyzeImageWithAI({
+        if (!isValidImageBase64(f.imageBase64) || !hasValidImageSignature(f.imageBase64)) continue;
+        validFrames.push({
+          timestampSec: Math.max(0, Number(f.timestampSec) || 0),
           imageBase64: f.imageBase64,
           mimeType,
+        });
+      }
+
+      if (validFrames.length === 0) {
+        return res.status(400).json({
+          error: VALIDATION_MESSAGES.corruptedFile,
+          validationStatus: 'corrupted',
+        });
+      }
+
+      // Step 1: Validate actual video keyframes BEFORE running helmet detection
+      const validation = await validateUploadedMediaWithAI({
+        mediaType: 'video',
+        frames: validFrames.slice(0, 4).map((vf) => ({
+          imageBase64: vf.imageBase64,
+          mimeType: vf.mimeType,
+        })),
+      });
+      if (!validation.valid) {
+        return res.status(422).json({
+          error: validation.message,
+          validationStatus: validation.status,
+          detectedCategory: validation.detectedCategory,
+          reason: validation.reason,
+          validationConfidence: validation.confidence,
+        });
+      }
+
+      // Step 2: Only valid helmet-detection videos proceed to frame-by-frame analysis
+      const frameResults: VideoFrameAnalysis[] = [];
+      for (let i = 0; i < validFrames.length; i++) {
+        const f = validFrames[i];
+        const result = await analyzeImageWithAI({
+          imageBase64: f.imageBase64,
+          mimeType: f.mimeType,
           source: 'video_upload',
           confidenceThreshold: Number(confidenceThreshold) || 60,
         });
 
         if (captureEvidence && (result.overallStatus === 'warning' || result.overallStatus === 'safe')) {
-          result.evidenceUrl = saveEvidenceFile(f.imageBase64, mimeType);
+          result.evidenceUrl = saveEvidenceFile(f.imageBase64, f.mimeType);
         }
 
         recentDetections.unshift(result);
         if (recentDetections.length > MAX_RECENT) recentDetections.pop();
 
-        frameResults.push({ timestampSec, result });
+        frameResults.push({ timestampSec: f.timestampSec, result });
       }
 
       if (frameResults.length === 0) {
@@ -563,11 +656,16 @@ async function startServer() {
       const language =
         body.language === 'hi' || body.language === 'mr' ? body.language : 'en';
 
+      const mode =
+        body.mode === 'search' || body.mode === 'maps' ? body.mode : 'standard';
+
       const result = await askRoadSafetyAssistant({
         message,
         language,
         history: Array.isArray(body.history) ? body.history : undefined,
         statsSummary: body.statsSummary,
+        mode,
+        location: body.location,
       });
 
       res.json(result);
