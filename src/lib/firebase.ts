@@ -3,12 +3,14 @@ import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
 } from 'firebase/auth';
@@ -113,7 +115,10 @@ export function mapFirebaseAuthError(err: unknown): string {
     return 'Sign-in popup was closed before completing authentication.';
   }
   if (key.includes('auth/popup-blocked')) {
-    return 'Your browser blocked the sign-in popup. Please allow popups for this site and retry.';
+    return 'Popup was blocked by your browser. Redirecting to Google sign-in instead…';
+  }
+  if (key.includes('auth/account-exists-with-different-credential')) {
+    return 'An account already exists with this email using a different sign-in method. Sign in with your email and password.';
   }
   if (key.includes('auth/email-already-in-use')) {
     return 'An account with this email already exists. Please sign in instead.';
@@ -146,8 +151,54 @@ export function mapFirebaseAuthError(err: unknown): string {
   return message || 'Authentication failed. Please try again.';
 }
 
-export async function signInWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+let googleSignInInFlight = false;
+let redirectResultHandled = false;
+
+export async function signInWithGoogleRedirect(): Promise<{ redirected: true }> {
+  await signInWithRedirect(auth, googleProvider);
+  return { redirected: true };
+}
+
+/**
+ * Attempts Google popup sign-in first, prevents duplicate popups, and automatically
+ * falls back to redirect sign-in if the browser blocks popups (common on mobile & strict browsers).
+ */
+export async function signInWithGoogle(): Promise<{ redirected: boolean }> {
+  if (googleSignInInFlight) {
+    return { redirected: false };
+  }
+  googleSignInInFlight = true;
+  try {
+    await signInWithPopup(auth, googleProvider);
+    return { redirected: false };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-browser'
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return { redirected: true };
+    }
+    throw err;
+  } finally {
+    googleSignInInFlight = false;
+  }
+}
+
+export async function completeGoogleRedirectSignIn() {
+  if (redirectResultHandled) return null;
+  redirectResultHandled = true;
+  try {
+    const res = await getRedirectResult(auth);
+    return res?.user ?? null;
+  } catch (err) {
+    // Allow re-attempt on future explicit sign-in if needed
+    throw err;
+  }
 }
 
 export async function loginWithEmail(email: string, password: string) {

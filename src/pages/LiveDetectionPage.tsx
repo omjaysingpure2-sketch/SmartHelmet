@@ -82,6 +82,7 @@ export function LiveDetectionPage({
   const snapshotCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const isAnalyzingRef = useRef(false);
+  const cameraStartingRef = useRef(false);
   const autoTimerRef = useRef<number | null>(null);
   const trackerRef = useRef<VehicleTracker>(new VehicleTracker());
   const stabilizerRef = useRef<ActivityStabilizer>(new ActivityStabilizer());
@@ -183,6 +184,7 @@ export function LiveDetectionPage({
 
   const startCamera = useCallback(
     async (overrideDeviceId?: string, overrideFacing?: 'user' | 'environment') => {
+      if (cameraStartingRef.current) return;
       if (!navigator.mediaDevices?.getUserMedia) {
         const msg =
           'Camera API (navigator.mediaDevices.getUserMedia) is unavailable. Open this app over HTTPS or http://localhost.';
@@ -197,6 +199,11 @@ export function LiveDetectionPage({
         setCameraError('Camera preview element (#cameraPreview) not found in the page.');
         return;
       }
+
+      cameraStartingRef.current = true;
+      video.setAttribute('playsinline', 'true');
+      video.setAttribute('webkit-playsinline', 'true');
+      video.muted = true;
 
       setCameraLoading(true);
       setCameraError(null);
@@ -246,6 +253,18 @@ export function LiveDetectionPage({
         setCameraActive(true);
 
         const activeTrack = stream.getVideoTracks()[0];
+        if (activeTrack) {
+          activeTrack.onended = () => {
+            if (streamRef.current === stream) {
+              setCameraActive(false);
+              setAutoAnalyze(false);
+              setResolution('');
+              setCameraStatusMsg(null);
+              setCameraError('Camera stream ended unexpectedly. Click Retry Camera to restart.');
+              streamRef.current = null;
+            }
+          };
+        }
         const activeSettings = (activeTrack?.getSettings?.() ?? {}) as Record<string, unknown>;
         const activeCaps = (activeTrack?.getCapabilities?.() ?? {}) as Record<string, unknown>;
 
@@ -298,6 +317,7 @@ export function LiveDetectionPage({
         onErrorNotify('camera_error', 'Camera Access Error', readable);
         console.error('Camera start error:', err);
       } finally {
+        cameraStartingRef.current = false;
         setCameraLoading(false);
       }
     },
@@ -775,13 +795,33 @@ export function LiveDetectionPage({
             />
 
             {!cameraActive && !cameraLoading && (
-              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center text-center p-6 bg-slate-900 text-slate-200">
-                <Camera className="w-10 h-10 text-slate-400 mb-3" />
-                <p className="text-base font-semibold text-white">{t.camera.stoppedTitle}</p>
-                <p className="text-sm text-slate-400 max-w-md mt-1">
-                  Click <span className="text-white font-medium">{t.camera.start}</span> to open your{' '}
-                  {mobile ? 'phone camera' : 'laptop webcam'}, or use Upload Image / Video independently.
-                </p>
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center text-center p-6 bg-slate-900 text-slate-200 gap-2">
+                {cameraError ? (
+                  <>
+                    <AlertCircle className="w-10 h-10 text-red-400" />
+                    <p className="text-base font-semibold text-white">Unable to open camera</p>
+                    <p className="text-xs text-slate-300 max-w-md leading-relaxed">
+                      {cameraError}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void startCamera(selectedDeviceId || undefined)}
+                      className="mt-2 inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-white text-slate-900 rounded-lg hover:bg-slate-100 transition-colors"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      Retry Camera
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <Camera className="w-10 h-10 text-slate-400 mb-1" />
+                    <p className="text-base font-semibold text-white">{t.camera.stoppedTitle}</p>
+                    <p className="text-sm text-slate-400 max-w-md">
+                      Click <span className="text-white font-medium">{t.camera.start}</span> to open your{' '}
+                      {mobile ? 'phone camera' : 'laptop webcam'}, or use Upload Image / Video independently.
+                    </p>
+                  </>
+                )}
               </div>
             )}
 

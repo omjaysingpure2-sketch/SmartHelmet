@@ -26,8 +26,20 @@ export class ApiRequestError extends Error {
  * Never hardcodes localhost for production builds.
  */
 export function getApiBaseUrl(): string {
-  const configured = String(import.meta.env.VITE_API_BASE_URL || '').trim();
-  return configured.replace(/\/+$/, '');
+  const configured = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!configured) return '';
+  if (typeof window !== 'undefined') {
+    const pageHost = window.location.hostname.toLowerCase();
+    const isPageLocal = pageHost === 'localhost' || pageHost === '127.0.0.1';
+    const isApiLocal = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(configured);
+    if (!isPageLocal && isApiLocal) {
+      console.warn(
+        'Ignoring localhost VITE_API_BASE_URL on a public origin; falling back to same-origin /api/* routes.'
+      );
+      return '';
+    }
+  }
+  return configured;
 }
 
 export function resolveApiUrl(path: string): string {

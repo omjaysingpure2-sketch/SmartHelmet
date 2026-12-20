@@ -1,11 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Shield, Lock, AlertCircle, CheckCircle2, Eye, EyeOff, Loader2, Mail } from 'lucide-react';
 import {
+  completeGoogleRedirectSignIn,
   loginWithEmail,
   mapFirebaseAuthError,
   registerWithEmail,
   resetPasswordByEmail,
   signInWithGoogle,
+  signInWithGoogleRedirect,
 } from '../lib/firebase';
 import { I18N } from '../lib/i18n';
 import type { AppLanguage } from '../types/detection';
@@ -32,18 +34,66 @@ export function AuthPage({ mode, language = 'en', onNavigate, onSuccess }: Props
   const [showPassword, setShowPassword] = useState(false);
   const [resetEmail, setResetEmail] = useState('');
 
+  const [showRedirectRetry, setShowRedirectRetry] = useState(false);
+
   const isRegister = mode === 'register';
 
+  useEffect(() => {
+    let active = true;
+    completeGoogleRedirectSignIn()
+      .then((user) => {
+        if (active && user) {
+          onSuccess();
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setError(mapFirebaseAuthError(err));
+        }
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleGoogleAuth = async () => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
+    setShowRedirectRetry(false);
     try {
-      await signInWithGoogle();
+      const outcome = await signInWithGoogle();
+      if (outcome.redirected) {
+        setNotice('Redirecting to Google sign-in…');
+        return;
+      }
       onSuccess();
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code.includes('popup')) {
+        setShowRedirectRetry(true);
+      }
       setError(mapFirebaseAuthError(err));
     } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGoogleRedirect = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice('Redirecting to Google sign-in…');
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setNotice(null);
+      setError(mapFirebaseAuthError(err));
       setBusy(false);
     }
   };
@@ -276,6 +326,17 @@ export function AuthPage({ mode, language = 'en', onNavigate, onSuccess }: Props
               ? a.registerGoogle
               : a.signInGoogle}
         </button>
+
+        {showRedirectRetry && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleGoogleRedirect}
+            className="w-full text-center text-xs font-medium text-sky-700 hover:text-sky-900 underline underline-offset-2 disabled:opacity-50"
+          >
+            Continue with Google redirect sign-in instead
+          </button>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
           <button

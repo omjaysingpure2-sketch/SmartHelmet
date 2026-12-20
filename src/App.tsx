@@ -26,6 +26,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import {
   auth,
+  completeGoogleRedirectSignIn,
   mapFirebaseAuthError,
   refreshAuthUser,
   resendVerificationEmail,
@@ -187,8 +188,11 @@ export default function App() {
     refreshHardwareStatus();
   }, [refreshHardwareStatus]);
 
-  // Firebase Auth listener
+  // Firebase Auth listener + handle returning Google redirect sign-in
   useEffect(() => {
+    completeGoogleRedirectSignIn().catch((err) => {
+      console.error('Google redirect sign-in error:', err);
+    });
     const unsub = onAuthStateChanged(auth, async (user) => {
       setEmailVerifiedOverride(null);
       setFbUser(user);
